@@ -6,3 +6,17 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 description = "Synchronization primitives for Rust futures and blocking threads."
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "wait_word"
+harness = false
+
+[[bench]]
+name = "handoff"
+harness = false
