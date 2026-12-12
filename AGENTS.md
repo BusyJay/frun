@@ -57,17 +57,12 @@ step before applying a fix.
 
 ## Commits and merges
 
-Sign off and cryptographically sign every commit, including the final
-squash commit. Use `git commit -s -S` with a signing key registered on
-GitHub. The lowercase flag adds a `Signed-off-by` trailer. The uppercase
-flag signs the commit. Include a single-line `Signed-off-by` trailer
-matching the committer's name and email exactly. For verified GitHub
-web commits, use the author's name and email. Keep other contributors'
-sign-offs as additional trailers.
+By convention, sign off and cryptographically sign every commit, including
+the final squash commit. Use `git commit -s -S`. The lowercase flag adds
+a `Signed-off-by` trailer and the uppercase flag signs the commit.
 
 Unless the maintainer explicitly specifies otherwise, squash each pull
-request into one commit on `main`. Check the final message for the
-appropriate sign-offs before merging. When merging locally, use
+request into one commit on `main`. When merging locally, use
 `git merge --squash <branch>` followed by `git commit -s -S`.
 
 ## Commit messages

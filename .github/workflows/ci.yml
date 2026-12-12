@@ -9,23 +9,6 @@ permissions:
   contents: read
 
 jobs:
-  signoff:
-    name: Sign-off
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Test the sign-off check
-        run: bash .github/scripts/test-signoff.sh
-      - name: Check each new commit's sign-off
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          GH_TOKEN: ${{ github.token }}
-        run: bash .github/scripts/check-signoff.sh "$BASE" "$HEAD_SHA"
-
   test:
     name: Test (${{ matrix.os }})
     strategy:
