@@ -55,6 +55,16 @@ during investigation. If the cause remains unclear, share reproduction
 steps, evidence, and hypotheses with the maintainer and agree on the next
 step before applying a fix.
 
+## Commits and merges
+
+By convention, sign off and cryptographically sign every commit, including
+the final squash commit. Use `git commit -s -S`. The lowercase flag adds
+a `Signed-off-by` trailer and the uppercase flag signs the commit.
+
+Unless the maintainer explicitly specifies otherwise, squash each pull
+request into one commit on `main`. When merging locally, use
+`git merge --squash <branch>` followed by `git commit -s -S`.
+
 ## Commit messages
 
 Follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
