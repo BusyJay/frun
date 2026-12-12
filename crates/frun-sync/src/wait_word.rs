@@ -15,6 +15,12 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
+// Tune only the measured target. The cost of a spin hint varies by CPU.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+type WaitBackoff = Backoff<2, 256>;
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+type WaitBackoff = Backoff<1, 128>;
+
 /// A process-local atomic word with a shared queue for async and blocking waits.
 ///
 /// Pin the word once, on the stack with [`pin!`] or in a shared owner with
@@ -40,7 +46,7 @@ use std::{
 /// ```
 pub struct WaitWord {
     value: AtomicU32,
-    backoff: Backoff,
+    backoff: WaitBackoff,
     queue: Lock<Queue>,
 }
 
@@ -49,7 +55,7 @@ impl WaitWord {
     pub const fn new(value: u32) -> Self {
         Self {
             value: AtomicU32::new(value),
-            backoff: Backoff::new(),
+            backoff: WaitBackoff::new(),
             queue: Lock::new(Queue {
                 head: None,
                 tail: None,

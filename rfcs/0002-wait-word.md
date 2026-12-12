@@ -137,9 +137,12 @@ section must never depend on running another task.
 The blocking path samples a per-word backoff hint before registration.
 That decision sets the initial signal state and stays fixed for this wait.
 After registration, a spinning waiter checks its private signal before
-each processor hint (`std::hint::spin_loop`), up to 128 times. This keeps
-the interval between checks short without yielding the OS thread. Three
-misses suppress spinning until the byte counter wraps. A successful probe
+each batch of processor hints (`std::hint::spin_loop`). Start with one
+hint and double the batch up to a fixed cap. Stop when the total budget
+is spent. On Linux x86-64, cap batches at two hints and the total at
+256. Other targets keep one hint per check and a budget of 128 until
+measured. Neither path yields the OS thread. Three misses suppress
+spinning until the byte counter wraps. A successful probe
 resets the counter. Concurrent attempts may overwrite each other's hints.
 Only the signal and queue protocol determine when a waiter can return.
 
@@ -234,8 +237,8 @@ maintaining a separate lock algorithm for each kernel.
 
 - [Crossbeam Backoff](https://docs.rs/crossbeam-utils/latest/crossbeam_utils/struct.Backoff.html)
   uses processor hints in increasing batches for contended retries. A
-  private signal favors frequent checks, so WaitWord adapts the decision
-  to spin across waits and keeps the interval fixed within a wait.
+  private signal favors frequent checks, so WaitWord keeps batches
+  small and adapts the decision to spin across waits.
 - [Linux futexes](https://man7.org/linux/man-pages/man2/futex.2.html)
   provide the compare-and-block operation for the Linux queue mutex.
 - [POSIX mutex initialization and destruction](https://man7.org/linux/man-pages/man3/pthread_mutex_destroy.3p.html)
