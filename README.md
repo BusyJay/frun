@@ -7,8 +7,12 @@ Safety and correctness are required. Among designs that meet those requirements,
 performance comes first. We evaluate throughput, tail latency, and resource use
 with repeatable benchmarks.
 
-The repository currently contains the project design and a buildable library
-skeleton. The runtime API and scheduler are still open for design.
+## Workspace
+
+- [`frun`](src/lib.rs) is the root package for the runtime. The scheduler
+  and runtime API are still open for design.
+- [`frun-sync`](crates/frun-sync) provides synchronization primitives for
+  futures and blocking threads. It has no dependency on the runtime.
 
 ## Design
 
