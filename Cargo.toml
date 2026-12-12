@@ -1,0 +1,7 @@
+[package]
+name = "frun"
+version = "0.1.0"
+edition = "2024"
+description = "A performance-first, work-stealing async runtime for Rust."
+repository = "https://github.com/BusyJay/frun"
+publish = false
