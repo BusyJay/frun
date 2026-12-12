@@ -24,3 +24,7 @@ Use the latest stable Rust toolchain.
 cargo +stable build
 cargo +stable test
 ```
+
+## License
+
+frun is licensed under the [Apache License 2.0](LICENSE).
