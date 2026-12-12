@@ -17,19 +17,14 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Check each new commit for a Signed-off-by trailer
+      - name: Test the sign-off check
+        run: bash .github/scripts/test-signoff.sh
+      - name: Check each new commit's sign-off
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: |
-          commits=$(git rev-list "$BASE..$HEAD_SHA")
-          for commit in $commits; do
-            trailers=$(git show -s --format='%(trailers:key=Signed-off-by,valueonly)' "$commit")
-            if ! grep -Eq '^[^<>]+ <[^<>[:space:]]+@[^<>[:space:]]+>$' <<< "$trailers"; then
-              echo "::error::Missing Signed-off-by trailer in $commit. Use git commit -s -S."
-              exit 1
-            fi
-          done
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/check-signoff.sh "$BASE" "$HEAD_SHA"
 
   test:
     name: Test (${{ matrix.os }})

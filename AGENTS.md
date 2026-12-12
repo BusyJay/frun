@@ -60,7 +60,10 @@ step before applying a fix.
 Sign off and cryptographically sign every commit, including the final
 squash commit. Use `git commit -s -S` with a signing key registered on
 GitHub. The lowercase flag adds a `Signed-off-by` trailer. The uppercase
-flag signs the commit.
+flag signs the commit. Include a single-line `Signed-off-by` trailer
+matching the committer's name and email exactly. For verified GitHub
+web commits, use the author's name and email. Keep other contributors'
+sign-offs as additional trailers.
 
 Unless the maintainer explicitly specifies otherwise, squash each pull
 request into one commit on `main`. Check the final message for the
