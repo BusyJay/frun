@@ -148,6 +148,53 @@ fn refill_races_a_thief_without_losing_tasks() {
 }
 
 #[test]
+fn registering_a_new_tail_visitor_races_retirement() {
+    tail_registration_races_retirement(false);
+}
+
+#[test]
+fn reusing_a_tail_visitor_races_retirement() {
+    tail_registration_races_retirement(true);
+}
+
+fn tail_registration_races_retirement(reuse: bool) {
+    loom::model(move || {
+        let q = Arc::new(GlobalQueue::with_block_size(1).unwrap());
+        q.push(0);
+        assert_eq!(q.pop(), Some(0));
+
+        // Keep the writer's slow path off the visitor's shard so only
+        // the reuse case starts registration with an idle record.
+        let index = visitors::shard() ^ 1;
+        if reuse {
+            drop(q.protect(&q.tail, index));
+        }
+        let (done, retired) = loom::sync::mpsc::channel();
+        let peer = q.clone();
+        let visitor = thread::spawn(move || {
+            let visit = peer.protect(&peer.tail, index);
+            // Only synchronize after validation. Keep the visit live
+            // through the scan, including when it pinned the old tail.
+            retired.recv().unwrap();
+            if visit.ptr == peer.tail.load(SeqCst) {
+                assert_eq!(peer.pool.len(), 1);
+                assert_eq!(visit.block().base, 1);
+            } else {
+                assert_eq!(peer.pool.len(), 0);
+                assert_eq!(visit.block().base, 0);
+            }
+            assert!(visit.block().ready(0));
+        });
+        q.push(1);
+        assert_eq!(q.pop(), Some(1));
+        done.send(()).unwrap();
+        visitor.join().unwrap();
+        assert_eq!(q.pool.len(), 1);
+        assert_eq!(q.pop(), None);
+    });
+}
+
+#[test]
 fn clearing_a_tail_visit_races_the_retirement_scan() {
     loom::model(|| {
         let q = Arc::new(GlobalQueue::with_block_size(1).unwrap());
