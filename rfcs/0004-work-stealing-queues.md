@@ -375,6 +375,11 @@ SC fences. It uses smaller groups and fewer visitor shards, and leaves
 permit registration outside the model. Native stress tests exercise the
 actual atomic operations.
 
+Use the [queue benchmarks](../README.md#comparing-queue-changes) to
+compare owner operations, global claims, worker refills and peer steals
+on the same hardware. They measure queue throughput with word-sized
+tasks. End-to-end wake latency also depends on scheduling and execution.
+
 ## Drawbacks
 
 Continuous local arrivals can starve older local tasks and global

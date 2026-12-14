@@ -13,5 +13,12 @@ crossbeam-utils = "0.8"
 [target.'cfg(frun_loom)'.dependencies]
 loom = "0.7"
 
+[dev-dependencies]
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "queues"
+harness = false
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(frun_loom)", "cfg(frun_queue_narrow)"] }

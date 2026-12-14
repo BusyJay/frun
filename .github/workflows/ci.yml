@@ -21,6 +21,8 @@ jobs:
         run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
       - run: cargo +stable fmt --all --check
       - run: cargo +stable clippy --workspace --all-targets -- -D warnings
+      - name: Smoke-test queue benchmarks
+        run: cargo +stable bench -p frun-runtime --bench queues -- --test
       - name: Model local and global queue interleavings
         env:
           RUSTFLAGS: --cfg frun_loom
