@@ -24,11 +24,9 @@ for the first waiter.
 
 ## Guide-level explanation
 
-The `frun-sync` crate owns synchronization primitives that can be used
-without the runtime. Import `frun_sync::{Wait, WaitWord}` directly or use
-the same types through the `frun` root package. The Cargo workspace keeps
-the implementation, platform dependencies, tests, and benchmarks together
-in `crates/frun-sync`.
+Import `frun::sync::{Wait, WaitWord}`. Libraries that only need
+synchronization can depend on `frun-sync` directly and import
+`frun_sync::{Wait, WaitWord}`.
 
 Consider a one-shot readiness flag shared by an async task and an
 external thread. Both wait on the same `WaitWord`, initially zero. The

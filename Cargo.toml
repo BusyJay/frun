@@ -1,6 +1,5 @@
 [workspace]
-members = ["crates/frun-sync"]
-default-members = [".", "crates/frun-sync"]
+members = ["crates/*"]
 resolver = "3"
 
 [workspace.package]
@@ -10,14 +9,6 @@ license = "Apache-2.0"
 repository = "https://github.com/BusyJay/frun"
 publish = false
 
-[package]
-name = "frun"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-repository.workspace = true
-publish.workspace = true
-description = "A performance-first, work-stealing async runtime for Rust."
-
-[dependencies]
-frun-sync = { path = "crates/frun-sync" }
+[workspace.dependencies]
+frun-runtime = { path = "crates/runtime" }
+frun-sync = { path = "crates/sync" }
