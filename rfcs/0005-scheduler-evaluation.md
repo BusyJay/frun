@@ -54,7 +54,8 @@ RFC leaves the runtime scheduling decision open.
   time. Report both offered and accepted counts. Use the same observation
   interval for competing classes, including any drain.
 - Simulated workers complete simultaneous events in a stable order.
-  Native workers and the submitter share a monotonic epoch. Use cheap
+  Start the shared monotonic epoch after all native workers register
+  as idle. Exclude pool startup from solo and loaded replays. Use cheap
   counter reads around each step and defer conversion to nanoseconds
   until after the run. Preserve equal timestamps. Report clock read
   cost and observed granularity separately. A counter must be comparable
@@ -67,7 +68,9 @@ RFC leaves the runtime scheduling decision open.
   Timestamp admission after acquiring capacity. Wake registered idle
   workers on publication and release waiting threads if startup fails.
   Native workers own their sample buffers. Collect and validate results
-  outside the timed run. Bound fixture size and reject invalid settings.
+  outside the timed run. Check raw timestamps for per-worker ordering
+  and child completion before join readiness. Bound fixture size and
+  reject invalid settings.
   Terminate idle workers after all requests resolve. No new runtime
   synchronization primitives or unsafe queue operations are required.
 - Check small schedules with known results, overload, admission, fan-out,

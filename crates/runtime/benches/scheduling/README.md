@@ -116,7 +116,13 @@ A separate pass counts equal readings and reports the smallest observed
 positive difference in nanoseconds. This is a sampling diagnostic. Read
 cost, clock granularity and measurement accuracy are distinct.
 
-The submitter and workers share one monotonic origin. On x86-64 Linux
+The submitter starts the shared clock after all workers have registered
+as idle. The first submission wakes a worker through the normal idle list.
+Even in a solo replay, the engine waits for the last request to finish or
+be rejected before waking all remaining sleepers for shutdown. This keeps
+pool startup and shutdown broadcasts out of the slowdown baseline.
+
+On x86-64 Linux
 and Windows, `auto` prefers invariant TSC. `--clock tsc` requires it
 and fails on unsupported hosts. `--clock system` skips TSC detection.
 The simulator always uses virtual time.
@@ -129,7 +135,9 @@ clock if any check fails. The ordered read uses RDTSCP followed by LFENCE.
 The counter measures elapsed time, not CPU cycles consumed by the task.
 
 Startup samples cannot prove synchronization on every CPU. After a
-replay, reject backwards handoffs or elapsed time outside the reference
+replay, check raw ticks before rounding to nanoseconds. Reject backwards
+handoffs, overlapping polls on one worker and any join marked ready before
+the last child finished. Also reject elapsed time outside the reference
 bracket by more than 0.2% plus 5 µs. Rerun with `--clock system` in
 that case. Never switch the timebase inside a run. The clock check
 includes Instant for comparison when a different timebase is selected.

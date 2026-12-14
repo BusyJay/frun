@@ -65,6 +65,13 @@ impl State<'_> {
         }
     }
 
+    fn unregister(&self, i: usize) {
+        let mut idle = self.idle.lock().unwrap();
+        if let Some(pos) = idle.iter().position(|&id| id == i) {
+            idle.swap_remove(pos);
+        }
+    }
+
     fn next_native(&self, i: usize, w: &mut Runner<'_>) -> Option<Task> {
         loop {
             if self.outstanding.load(Relaxed) == 0 {
@@ -83,13 +90,18 @@ impl State<'_> {
                 w.parks += 1;
                 thread::park_timeout(Duration::from_millis(1));
             }
-            let mut idle = self.idle.lock().unwrap();
-            if let Some(pos) = idle.iter().position(|&id| id == i) {
-                idle.swap_remove(pos);
-            }
+            self.unregister(i);
             if task.is_some() {
                 return task;
             }
+        }
+    }
+
+    fn resolve(&self) {
+        // A zero horizon (including solo) must not broadcast to all
+        // sleepers while the first request is still running.
+        if self.outstanding.fetch_sub(1, Relaxed) == 1 {
+            self.notify(self.c.workers);
         }
     }
 
@@ -98,7 +110,7 @@ impl State<'_> {
         let active = &self.live[job.class];
         if self.c.limit != 0 && active.load(Relaxed) >= self.c.limit {
             rejected.push(id);
-            self.outstanding.fetch_sub(1, Relaxed);
+            self.resolve();
             return;
         }
         // One producer increments. Workers only release admission slots.
@@ -186,7 +198,7 @@ impl State<'_> {
             }
             _ => {
                 self.live[job.class].fetch_sub(1, Relaxed);
-                self.outstanding.fetch_sub(1, Relaxed);
+                self.resolve();
             }
         }
     }
@@ -239,17 +251,29 @@ impl State<'_> {
         rounds: u64,
     ) -> Result<(), String> {
         thread::scope(|scope| {
-            // Each worker sends a private start channel. If any spawn fails,
-            // dropping the receiver and its queued senders cancels the rest.
-            let (ready, arrivals) = mpsc::channel();
+            // If any spawn fails, dropping the private start senders cancels
+            // the workers already waiting. No fixed-size barrier is needed.
+            let mut starts = Vec::with_capacity(workers.len());
+            let (ready, registrations) = mpsc::channel();
             let mut handles = Vec::with_capacity(workers.len());
             for (i, w) in workers.iter_mut().enumerate() {
                 let ready = ready.clone();
+                let (start, signal) = mpsc::channel();
+                starts.push(start);
                 let handle = thread::Builder::new()
                     .spawn_scoped(scope, move || {
-                        let Some(clock) = await_start(ready) else {
+                        if !register(i, signal, ready) {
                             return;
+                        }
+                        // The first publication uses the normal idle list.
+                        // Ignore spurious wakes before the epoch exists.
+                        let clock = loop {
+                            thread::park_timeout(Duration::from_millis(1));
+                            if let Some(clock) = self.epoch.get() {
+                                break *clock;
+                            }
                         };
+                        self.unregister(i);
                         while let Some(task) = self.next_native(i, w) {
                             let job = self.trace[task.id].job;
                             let cost = job.cost(task.step);
@@ -267,25 +291,27 @@ impl State<'_> {
                 handles.push(handle);
             }
             drop(ready);
-            let starts: Vec<_> = arrivals.into_iter().collect();
-            assert_eq!(starts.len(), handles.len());
             self.threads
                 .set(handles.iter().map(|h| h.thread().clone()).collect())
                 .unwrap();
+            for start in starts {
+                start.send(()).unwrap();
+            }
+            // Account for the complete pool before sampling either clock.
+            let mut idle = self.idle.lock().unwrap();
+            idle.extend(registrations);
+            assert_eq!(idle.len(), handles.len());
+            drop(idle);
             let cpu = cpu_ns();
             let before = Instant::now();
             let clock = *self.epoch.get_or_init(|| self.c.clock.start());
             let after = Instant::now();
-            for start in starts {
-                start.send(clock).unwrap();
-            }
             for (id, arrival) in self.trace.iter().enumerate() {
                 wait_until(clock, arrival.at);
                 self.inject(id, &mut data.rejected);
             }
             data.last_submission = clock.ns(clock.read());
             wait_until(clock, horizon);
-            self.notify(self.c.workers);
             for handle in handles {
                 handle.join().unwrap();
             }
@@ -303,11 +329,8 @@ impl State<'_> {
     }
 }
 
-fn await_start(ready: mpsc::Sender<mpsc::Sender<Clock>>) -> Option<Clock> {
-    let (start, clock) = mpsc::channel();
-    ready.send(start).ok()?;
-    drop(ready);
-    clock.recv().ok()
+fn register(i: usize, signal: mpsc::Receiver<()>, ready: mpsc::Sender<usize>) -> bool {
+    signal.recv().is_ok() && ready.send(i).is_ok()
 }
 
 fn wait_until(clock: Clock, target: u64) {
@@ -412,13 +435,16 @@ impl<'a> Replay<'a> {
             state.native(&mut workers, &mut data, horizon, self.rounds)?;
         }
         assert_eq!(state.outstanding.load(Relaxed), 0);
+        if let Some(clock) = state.epoch.get() {
+            validate_ticks(
+                workers.iter().map(|w| w.samples.as_slice()),
+                trace,
+                clock.read(),
+            )?;
+        }
         for mut worker in workers {
             if let Some(clock) = state.epoch.get() {
-                let limit = clock.read();
                 for s in &mut worker.samples {
-                    if s.task.ready > s.start || s.start > s.end || s.end > limit {
-                        return Err("clock went backwards, rerun with --clock system".into());
-                    }
                     s.task.ready = clock.ns(s.task.ready);
                     s.start = clock.ns(s.start);
                     s.end = clock.ns(s.end);
@@ -452,14 +478,77 @@ impl<'a> Replay<'a> {
     }
 }
 
+fn validate_ticks<'a>(
+    workers: impl IntoIterator<Item = &'a [Sample]>,
+    trace: &[Arrival],
+    limit: u64,
+) -> Result<(), String> {
+    // Worker buffers can be visited in either order. Keep both endpoints
+    // until all siblings have been seen, without touching the poll path.
+    let mut joins = HashMap::new();
+    for samples in workers {
+        let mut previous_end = 0;
+        for s in samples {
+            if s.start < previous_end || s.task.ready > s.start || s.start > s.end || s.end > limit
+            {
+                return Err("clock went backwards, rerun with --clock system".into());
+            }
+            previous_end = s.end;
+            if trace[s.task.id].job.join {
+                let (latest, ready) = joins.entry(s.task.id).or_insert((0, u64::MAX));
+                match s.task.step {
+                    Step::Fork => {}
+                    Step::Part(_) => *latest = (*latest).max(s.end),
+                    Step::Join => *ready = s.task.ready,
+                }
+            }
+        }
+    }
+    if joins.values().any(|(latest, ready)| latest > ready) {
+        return Err("join ready before child completion, rerun with --clock system".into());
+    }
+    Ok(())
+}
+
+fn check_ticks(job: Job) {
+    let trace = [Arrival {
+        at: 0,
+        job: Job {
+            fork: true,
+            join: true,
+            parts: 2,
+            ..job
+        },
+    }];
+    let sample = |step, ready, start, end| Sample {
+        task: Task { id: 0, step, ready },
+        start,
+        end,
+    };
+    let child = sample(Step::Part(US), 1, 2, 5);
+    let sibling = sample(Step::Part(US), 1, 2, 3);
+    let join = sample(Step::Join, 5, 5, 5);
+    let left = &[child][..];
+    let right = &[sibling, join][..];
+    validate_ticks([left, right], &trace, 5).unwrap();
+    // One tick of skew can disappear in the conversion to nanoseconds.
+    let early = &[sibling, sample(Step::Join, 4, 5, 5)][..];
+    for workers in [[left, early], [early, left]] {
+        assert!(validate_ticks(workers, &trace, 5).is_err());
+    }
+    let overlapping = &[child, sibling, join][..];
+    assert!(validate_ticks([overlapping], &trace, 5).is_err());
+}
+
 pub fn check() {
     // A partially started pool must join even if no start signal is sent.
     thread::scope(|scope| {
-        let (ready, arrivals) = mpsc::channel();
-        let worker = scope.spawn(move || await_start(ready));
-        let pending = arrivals.recv().unwrap();
-        drop(pending);
-        assert!(worker.join().unwrap().is_none());
+        let (ready, registrations) = mpsc::channel();
+        let (start, signal) = mpsc::channel();
+        let worker = scope.spawn(move || register(0, signal, ready));
+        drop(start);
+        assert!(!worker.join().unwrap());
+        assert!(registrations.recv().is_err());
     });
     use super::workload::trace;
     let c = Config {
@@ -491,6 +580,7 @@ pub fn check() {
         assert_eq!((x.task.id, x.start, x.end), (y.task.id, y.start, y.end));
     }
     let job = input[0].job;
+    check_ticks(job);
     let same = [Arrival { at: 0, job }; 4];
     let c = Config { limit: 2, ..c };
     let data = Replay::new(&c, false)
