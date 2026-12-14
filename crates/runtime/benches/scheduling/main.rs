@@ -127,6 +127,7 @@ impl Policy {
 
 #[derive(Debug)]
 struct Config {
+    clock: clock::Source,
     workers: usize,
     duration_ms: u64,
     load: u64,
@@ -149,6 +150,7 @@ struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            clock: clock::Source::default(),
             workers: 4,
             duration_ms: 100,
             load: 75,
@@ -172,13 +174,15 @@ impl Default for Config {
 
 fn parse() -> Result<Config, String> {
     let mut c = Config::default();
+    let mut clock_mode = String::from("auto");
+    let mut probe = false;
     let mut args = env::args().skip(1);
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--bench" => continue,
             "--clock-check" => {
-                clock::probe();
-                std::process::exit(0);
+                probe = true;
+                continue;
             }
             "--test" => {
                 c.test = true;
@@ -201,6 +205,7 @@ fn parse() -> Result<Config, String> {
                 .ok_or_else(|| format!("{flag} must be an integer in {min}..={max}"))
         };
         match flag.as_str() {
+            "--clock" if matches!(value.as_str(), "auto" | "system" | "tsc") => clock_mode = value,
             "--case" if value == "all" || CASES.contains(&value.as_str()) => c.case = value,
             "--policy" if value == "all" || Policy::ALL.iter().any(|p| p.name() == value) => {
                 c.policy = value
@@ -227,14 +232,23 @@ fn parse() -> Result<Config, String> {
             }
         }
     }
+    if probe || c.engine != "sim" || c.test {
+        c.clock = clock::Source::select(&clock_mode)?;
+    }
+    if probe {
+        clock::probe(c.clock);
+        std::process::exit(0);
+    }
     Ok(c)
 }
 
 fn run(mut c: Config) -> Result<(), String> {
     if c.test {
+        clock::check();
         engine::check();
         metrics::check();
         c = Config {
+            clock: c.clock,
             case: "all".into(),
             duration_ms: 12,
             workers: 2,

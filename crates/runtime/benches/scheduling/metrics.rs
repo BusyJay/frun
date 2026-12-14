@@ -217,7 +217,7 @@ pub fn report(
             if data.rounds == 0 {
                 "virtual"
             } else {
-                super::clock::Clock::NAME
+                c.clock.name()
             },
             stats.zero_polls
         );

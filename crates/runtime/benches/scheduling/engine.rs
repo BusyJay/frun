@@ -137,7 +137,9 @@ impl State<'_> {
         let job = self.trace[id].job;
         let lane = self.policy.lane(job.class);
         if lane == usize::from(w.balance > 0) {
-            let time = i128::from(s.end - s.start);
+            // Validate raw handoffs after joining. A skewed counter must
+            // not unwind one worker and leave the others waiting forever.
+            let time = i128::from(s.end.saturating_sub(s.start));
             match self.policy {
                 Policy::Weighted | Policy::LocalWeighted => {
                     w.balance += time * (i128::from(self.c.share) - 100 * lane as i128)
@@ -271,7 +273,9 @@ impl State<'_> {
                 .set(handles.iter().map(|h| h.thread().clone()).collect())
                 .unwrap();
             let cpu = cpu_ns();
-            let clock = *self.epoch.get_or_init(Clock::new);
+            let before = Instant::now();
+            let clock = *self.epoch.get_or_init(|| self.c.clock.start());
+            let after = Instant::now();
             for start in starts {
                 start.send(clock).unwrap();
             }
@@ -286,6 +290,14 @@ impl State<'_> {
                 handle.join().unwrap();
             }
             data.cpu = cpu.zip(cpu_ns()).map(|(a, b)| b.saturating_sub(a));
+            // Bracket both endpoints to exclude preemption between reads.
+            let lower = after.elapsed().as_nanos();
+            let elapsed = u128::from(clock.ns(clock.read()));
+            let upper = before.elapsed().as_nanos();
+            let tolerance = 5_000 + upper / 500;
+            if elapsed + tolerance < lower || elapsed > upper + tolerance {
+                return Err("clock drift during replay, rerun with --clock system".into());
+            }
             Ok(())
         })
     }
@@ -402,7 +414,11 @@ impl<'a> Replay<'a> {
         assert_eq!(state.outstanding.load(Relaxed), 0);
         for mut worker in workers {
             if let Some(clock) = state.epoch.get() {
+                let limit = clock.read();
                 for s in &mut worker.samples {
+                    if s.task.ready > s.start || s.start > s.end || s.end > limit {
+                        return Err("clock went backwards, rerun with --clock system".into());
+                    }
                     s.task.ready = clock.ns(s.task.ready);
                     s.start = clock.ns(s.start);
                     s.end = clock.ns(s.end);

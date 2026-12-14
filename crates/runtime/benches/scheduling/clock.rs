@@ -73,9 +73,130 @@ mod platform {
     }
 }
 
-pub use platform::Clock;
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows")
+))]
+mod tsc;
 
-pub fn probe() {
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Source(Backend);
+
+#[derive(Clone, Copy, Debug, Default)]
+enum Backend {
+    #[default]
+    System,
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    ))]
+    Tsc(tsc::Rate),
+}
+
+impl Source {
+    pub fn select(mode: &str) -> Result<Self, String> {
+        if mode == "system" {
+            return Ok(Self::default());
+        }
+        #[cfg(all(
+            target_arch = "x86_64",
+            any(target_os = "linux", target_os = "windows")
+        ))]
+        match tsc::Rate::qualify() {
+            Ok(rate) => return Ok(Self(Backend::Tsc(rate))),
+            Err(reason) if mode == "tsc" => return Err(format!("TSC unavailable: {reason}")),
+            Err(reason) => eprintln!("Using system clock: {reason}"),
+        }
+        if mode == "tsc" {
+            return Err("TSC requires x86-64 Linux or Windows".into());
+        }
+        Ok(Self::default())
+    }
+
+    pub fn name(self) -> &'static str {
+        match self.0 {
+            Backend::System => platform::Clock::NAME,
+            #[cfg(all(
+                target_arch = "x86_64",
+                any(target_os = "linux", target_os = "windows")
+            ))]
+            Backend::Tsc(_) => "tsc",
+        }
+    }
+
+    pub fn start(self) -> Clock {
+        match self.0 {
+            Backend::System => Clock::System(platform::Clock::new()),
+            #[cfg(all(
+                target_arch = "x86_64",
+                any(target_os = "linux", target_os = "windows")
+            ))]
+            Backend::Tsc(rate) => Clock::Tsc {
+                rate,
+                origin: rate.now(),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Clock {
+    System(platform::Clock),
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    ))]
+    Tsc {
+        rate: tsc::Rate,
+        origin: u64,
+    },
+}
+
+impl Clock {
+    #[inline]
+    pub fn read(self) -> u64 {
+        match self {
+            Self::System(clock) => clock.read(),
+            #[cfg(all(
+                target_arch = "x86_64",
+                any(target_os = "linux", target_os = "windows")
+            ))]
+            Self::Tsc { rate, origin } => rate.now().wrapping_sub(origin),
+        }
+    }
+
+    #[inline]
+    pub fn ns(self, ticks: u64) -> u64 {
+        match self {
+            Self::System(clock) => clock.ns(ticks),
+            #[cfg(all(
+                target_arch = "x86_64",
+                any(target_os = "linux", target_os = "windows")
+            ))]
+            Self::Tsc { rate, .. } => rate.ns(ticks),
+        }
+    }
+}
+
+pub fn check() {
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    ))]
+    tsc::check();
+    assert_eq!(
+        Source::select("system").unwrap().name(),
+        platform::Clock::NAME
+    );
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )))]
+    assert!(Source::select("tsc").is_err());
+}
+
+pub fn probe(source: Source) {
+    check();
     fn measure(name: &str, read: impl Fn() -> u64, ns: impl Fn(u64) -> u64) {
         const N: usize = 1_000_000;
         let mut times = [0; 9];
@@ -107,11 +228,10 @@ pub fn probe() {
         );
     }
     println!("clock,median_ns_per_read,min_positive_delta_ns,equal_reads,samples");
-    #[cfg(target_os = "macos")]
-    {
+    if source.name() != "Instant" {
         let origin = Instant::now();
         measure("Instant", || origin.elapsed().as_nanos() as u64, |t| t);
     }
-    let clock = Clock::new();
-    measure(Clock::NAME, || clock.read(), |t| clock.ns(t));
+    let clock = source.start();
+    measure(source.name(), || clock.read(), |t| clock.ns(t));
 }

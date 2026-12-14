@@ -29,6 +29,7 @@ drawing conclusions. No production defaults follow from these examples.
 | --- | --- | --- |
 | `--case` | mixed | One case from the table below or all |
 | `--engine` | both | sim, native or both |
+| `--clock` | auto | Native timebase, auto, system or tsc |
 | `--policy` | all | One of the six policies below or all |
 | `--workers` | 4 | Worker count, excluding the native submitter |
 | `--duration-ms` | 100 | Open-loop arrival window |
@@ -115,13 +116,29 @@ A separate pass counts equal readings and reports the smallest observed
 positive difference in nanoseconds. This is a sampling diagnostic. Read
 cost, clock granularity and measurement accuracy are distinct.
 
-The submitter and workers share one monotonic origin. On macOS the hot
+The submitter and workers share one monotonic origin. On x86-64 Linux
+and Windows, `auto` prefers invariant TSC. `--clock tsc` requires it
+and fails on unsupported hosts. `--clock system` skips TSC detection.
+The simulator always uses virtual time.
+
+Before replay, check CPUID for TSC, RDTSCP and invariant rate, and
+check user access on Linux. Calibrate once against Instant using five
+10 ms sleeps. At least four rates must be within 0.1% of their median.
+Check 32 round trips with another thread. Auto falls back to the system
+clock if any check fails. The ordered read uses RDTSCP followed by LFENCE.
+The counter measures elapsed time, not CPU cycles consumed by the task.
+
+Startup samples cannot prove synchronization on every CPU. After a
+replay, reject backwards handoffs or elapsed time outside the reference
+bracket by more than 0.2% plus 5 µs. Rerun with `--clock system` in
+that case. Never switch the timebase inside a run. The clock check
+includes Instant for comparison when a different timebase is selected.
+
+On macOS the hot
 path reads [Mach absolute time](https://developer.apple.com/library/archive/qa/qa1398/_index.html).
-The worker balance uses native ticks. Only arrival pacing and reporting
-need the timebase conversion. On other platforms the harness uses
-[Instant](https://doc.rust-lang.org/std/time/struct.Instant.html) so
-the OS can choose a counter valid across cores. The clock check includes
-the previous Instant path on macOS for comparison.
+Both Mach and TSC keep the worker balance in native ticks. Only arrival
+pacing, validation and reporting need conversion. The portable system
+clock uses [Instant](https://doc.rust-lang.org/std/time/struct.Instant.html).
 
 Admission precedes the first ready timestamp. Consecutive observations
 may have the same value, even across a self-wake. The CSV identifies

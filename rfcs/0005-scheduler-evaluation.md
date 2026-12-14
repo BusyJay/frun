@@ -58,8 +58,12 @@ RFC leaves the runtime scheduling decision open.
   counter reads around each step and defer conversion to nanoseconds
   until after the run. Preserve equal timestamps. Report clock read
   cost and observed granularity separately. A counter must be comparable
-  across workers and CPU migrations. Prefer a system timebase over
-  calibrating an unsynchronized per-core cycle count.
+  across workers and CPU migrations. On x86-64 Linux and Windows,
+  prefer ordered TSC reads when support, rate stability and cross-thread
+  ordering checks pass. Calibrate once against the OS clock before
+  starting workers. Fall back to the system clock on failed qualification.
+  Keep the selected timebase for the entire comparison, reject invalid
+  timing samples and allow either backend to be requested explicitly.
   Timestamp admission after acquiring capacity. Wake registered idle
   workers on publication and release waiting threads if startup fails.
   Native workers own their sample buffers. Collect and validate results
