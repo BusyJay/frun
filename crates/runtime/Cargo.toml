@@ -9,6 +9,7 @@ description = "Runtime and work-stealing scheduler for frun."
 
 [dependencies]
 crossbeam-utils = "0.8"
+frun-sync.workspace = true
 
 [target.'cfg(frun_loom)'.dependencies]
 loom = "0.7"

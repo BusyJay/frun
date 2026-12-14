@@ -1,5 +1,6 @@
 //! Claim an entire range before inspecting payloads.
 use super::*;
+use frun_sync::RetryBackoff;
 use std::time::{Duration, Instant};
 
 // Repeated probes of the active tail contend with the writers' fetch-add.
@@ -8,7 +9,7 @@ const PACE_SPINS: usize = 40;
 const BATCH_RETRY_SPINS: usize = 512;
 
 #[inline]
-fn pause(backoff: &crossbeam_utils::Backoff) {
+fn pause(backoff: &mut RetryBackoff) {
     #[cfg(frun_loom)]
     {
         let _ = backoff;
@@ -20,7 +21,7 @@ fn pause(backoff: &crossbeam_utils::Backoff) {
 
 // Keep backoff out of the loop over already published slots.
 #[cold]
-fn wait_for_slot(ready: &Publication, generation: bool, backoff: &crossbeam_utils::Backoff) {
+fn wait_for_slot(ready: &Publication, generation: bool, backoff: &mut RetryBackoff) {
     loop {
         pause(backoff);
         if ready.load(Acquire) == generation {
@@ -77,7 +78,7 @@ impl<T> GlobalQueue<T> {
         }
         let cursors = &self.cursors;
         let size = self.pool.size;
-        let backoff = crossbeam_utils::Backoff::new();
+        let mut backoff = RetryBackoff::default();
         let mut empty_since = None;
         loop {
             let first = cursors.claimed.load(Relaxed);
@@ -106,7 +107,7 @@ impl<T> GlobalQueue<T> {
                 if since.elapsed() >= timeout {
                     return 0;
                 }
-                pause(&backoff);
+                pause(&mut backoff);
                 if since.elapsed() >= timeout {
                     return 0;
                 }
@@ -116,7 +117,7 @@ impl<T> GlobalQueue<T> {
             if first > bound {
                 // A peer won the first claim in the next block. Its
                 // pointer update must precede all further claims there.
-                pause(&backoff);
+                pause(&mut backoff);
                 continue;
             }
             // After a short batch overlapped writers, spread a small
@@ -164,7 +165,7 @@ impl<T> GlobalQueue<T> {
             let block = unsafe { &*raw };
             let mut deliver = |slot: &Slot<T>, remaining| {
                 if slot.ready.load(Acquire) != block.generation {
-                    wait_for_slot(&slot.ready, block.generation, &backoff);
+                    wait_for_slot(&slot.ready, block.generation, &mut backoff);
                 }
                 // SAFETY: both traversals visit exactly the n slots in the
                 // claimed range once each, after acquiring publication.
@@ -196,7 +197,7 @@ impl<T> GlobalQueue<T> {
     // other consumer can detach old or advance beyond its successor.
     #[cold]
     unsafe fn cross(&self, old: *mut Block<T>, bound: usize) -> *mut Block<T> {
-        let backoff = crossbeam_utils::Backoff::new();
+        let mut backoff = RetryBackoff::default();
         // SAFETY: old is still the installed head. The issued ticket
         // ensures a publisher is responsible for installing this link.
         let next = loop {
@@ -204,14 +205,14 @@ impl<T> GlobalQueue<T> {
             if !next.is_null() {
                 break next;
             }
-            pause(&backoff);
+            pause(&mut backoff);
         };
         let _ = self.tail.compare_exchange(old, next, SeqCst, SeqCst);
         self.head.store(next, SeqCst);
         // SAFETY: both roots moved. The unpublished suffix may still
         // pin its chain of predecessors. No further transition is allowed
         // until all those writers have finished using the old links.
-        unsafe { self.retire_reserved(old, || pause(&backoff)) };
+        unsafe { self.retire_reserved(old, || pause(&mut backoff)) };
         self.head_end.store(bound + self.pool.size, Release);
         next
     }

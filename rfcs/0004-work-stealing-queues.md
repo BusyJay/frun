@@ -285,6 +285,15 @@ can dereference it because the acquired bound excludes an older head
 and installing a later head would have required a conflicting claim.
 The unfinished range pins the storage.
 
+Each claim uses a fresh `RetryBackoff` from `frun-sync`. Ordinary CAS
+retries double the number of spin hints from 1 to 64 and stay at 64.
+Waiting on a publisher, a block transition or a timed empty queue uses
+the same counter and yields the thread after the 64-hint step. The
+transition owner starts a separate counter for linking and retirement.
+The queue always rechecks its own atomics. No notification or shared
+wait history is required. The adaptive history in [RFC 0002](0002-wait-word.md)
+remains specific to waiting on a registered signal.
+
 | First unclaimed ticket relative to the bound | Action when work exists |
 | --- | --- |
 | Below | Limit the claim to the current block. |
@@ -316,7 +325,8 @@ reservations for a full request. Neither hint certifies publication.
 When a short multi-item claim overlaps further reservations, batch
 readers briefly pace attempts near the active tail for the next 256
 positions. Pacing preserves the sampled extent. Losing a CAS always
-requires a fresh snapshot.
+requires a fresh snapshot. A failed batch CAS at the active tail uses
+a fixed delay of 512 spin hints in place of exponential retry.
 
 ### Retirement and reuse
 
