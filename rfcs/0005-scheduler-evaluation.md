@@ -68,11 +68,12 @@ RFC leaves the runtime scheduling decision open.
   Timestamp admission after acquiring capacity. Wake registered idle
   workers on publication and release waiting threads if startup fails.
   Native workers own their sample buffers. Collect and validate results
-  outside the timed run. Check raw timestamps for per-worker ordering
-  and child completion before join readiness. Bound fixture size and
-  reject invalid settings.
-  Terminate idle workers after all requests resolve. No new runtime
-  synchronization primitives or unsafe queue operations are required.
+  outside the timed run. Check raw timestamps for submission order,
+  per-worker ordering and child completion before join readiness. Use
+  the same replay endpoint for drift and ordering checks. Bound fixture
+  size and reject invalid settings. Terminate idle workers after all
+  requests resolve. No new runtime synchronization primitives or unsafe
+  queue operations are required.
 - Check small schedules with known results, overload, admission, fan-out,
   reproducibility and native progress. CI exercises bounded cases without
   a timing threshold. For performance studies record hardware, toolchain,

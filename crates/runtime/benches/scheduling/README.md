@@ -137,10 +137,16 @@ The counter measures elapsed time, not CPU cycles consumed by the task.
 Startup samples cannot prove synchronization on every CPU. After a
 replay, check raw ticks before rounding to nanoseconds. Reject backwards
 handoffs, overlapping polls on one worker and any join marked ready before
-the last child finished. Also reject elapsed time outside the reference
-bracket by more than 0.2% plus 5 µs. Rerun with `--clock system` in
-that case. Never switch the timebase inside a run. The clock check
-includes Instant for comparison when a different timebase is selected.
+the last child finished. Check the submission end against its adjacent
+clock reads and the replay endpoint used for the drift check. Submission
+cannot end before any initial ready timestamp or the last scheduled
+arrival, even when that arrival was rejected. Workers may finish or
+publish continuations after submission ends.
+
+Also reject elapsed time outside the reference bracket by more than
+0.2% plus 5 µs. Rerun with `--clock system` if validation fails. Never
+switch the timebase inside a run. The clock check includes Instant for
+comparison when a different timebase is selected.
 
 On macOS the hot
 path reads [Mach absolute time](https://developer.apple.com/library/archive/qa/qa1398/_index.html).

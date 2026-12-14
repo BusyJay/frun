@@ -40,7 +40,7 @@ pub struct Arrival {
     pub job: Job,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     Fork,
     Part(u64),

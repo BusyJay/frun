@@ -249,7 +249,7 @@ impl State<'_> {
         data: &mut Data,
         horizon: u64,
         rounds: u64,
-    ) -> Result<(), String> {
+    ) -> Result<(u64, u64), String> {
         thread::scope(|scope| {
             // If any spawn fails, dropping the private start senders cancels
             // the workers already waiting. No fixed-size barrier is needed.
@@ -310,7 +310,12 @@ impl State<'_> {
                 wait_until(clock, arrival.at);
                 self.inject(id, &mut data.rejected);
             }
-            data.last_submission = clock.ns(clock.read());
+            // Bracket this single read instead of tracking a running
+            // maximum on the submission path. A transient jump can
+            // disappear by the time the workers finish draining.
+            let previous = clock.read();
+            let last_submission = clock.read();
+            let next = clock.read();
             wait_until(clock, horizon);
             for handle in handles {
                 handle.join().unwrap();
@@ -318,19 +323,33 @@ impl State<'_> {
             data.cpu = cpu.zip(cpu_ns()).map(|(a, b)| b.saturating_sub(a));
             // Bracket both endpoints to exclude preemption between reads.
             let lower = after.elapsed().as_nanos();
-            let elapsed = u128::from(clock.ns(clock.read()));
+            let limit = clock.read();
+            let elapsed = u128::from(clock.ns(limit));
             let upper = before.elapsed().as_nanos();
             let tolerance = 5_000 + upper / 500;
             if elapsed + tolerance < lower || elapsed > upper + tolerance {
                 return Err("clock drift during replay, rerun with --clock system".into());
             }
-            Ok(())
+            validate_submission(previous, last_submission, next, limit)?;
+            Ok((last_submission, limit))
         })
     }
 }
 
 fn register(i: usize, signal: mpsc::Receiver<()>, ready: mpsc::Sender<usize>) -> bool {
     signal.recv().is_ok() && ready.send(i).is_ok()
+}
+
+fn validate_submission(
+    previous: u64,
+    last_submission: u64,
+    next: u64,
+    limit: u64,
+) -> Result<(), String> {
+    if ![previous, last_submission, next, limit].is_sorted() {
+        return Err("invalid submission clock order, rerun with --clock system".into());
+    }
+    Ok(())
 }
 
 fn wait_until(clock: Clock, target: u64) {
@@ -432,16 +451,23 @@ impl<'a> Replay<'a> {
         if self.rounds == 0 {
             state.simulate(&mut workers, &mut data.rejected);
         } else {
-            state.native(&mut workers, &mut data, horizon, self.rounds)?;
-        }
-        assert_eq!(state.outstanding.load(Relaxed), 0);
-        if let Some(clock) = state.epoch.get() {
+            let (last_submission, limit) =
+                state.native(&mut workers, &mut data, horizon, self.rounds)?;
             validate_ticks(
                 workers.iter().map(|w| w.samples.as_slice()),
                 trace,
-                clock.read(),
+                last_submission,
+                limit,
             )?;
+            data.last_submission = state.epoch.get().unwrap().ns(last_submission);
+            // The final arrival may have been rejected without a sample.
+            if trace.last().is_some_and(|a| a.at > data.last_submission) {
+                return Err(
+                    "submission ended before final arrival, rerun with --clock system".into(),
+                );
+            }
         }
+        assert_eq!(state.outstanding.load(Relaxed), 0);
         for mut worker in workers {
             if let Some(clock) = state.epoch.get() {
                 for s in &mut worker.samples {
@@ -481,6 +507,7 @@ impl<'a> Replay<'a> {
 fn validate_ticks<'a>(
     workers: impl IntoIterator<Item = &'a [Sample]>,
     trace: &[Arrival],
+    last_submission: u64,
     limit: u64,
 ) -> Result<(), String> {
     // Worker buffers can be visited in either order. Keep both endpoints
@@ -494,7 +521,12 @@ fn validate_ticks<'a>(
                 return Err("clock went backwards, rerun with --clock system".into());
             }
             previous_end = s.end;
-            if trace[s.task.id].job.join {
+            let job = trace[s.task.id].job;
+            // Only the first step is published by the submitter.
+            if s.task.ready > last_submission && s.task.step == job.first() {
+                return Err("submission ended before admission, rerun with --clock system".into());
+            }
+            if job.join {
                 let (latest, ready) = joins.entry(s.task.id).or_insert((0, u64::MAX));
                 match s.task.step {
                     Step::Fork => {}
@@ -511,6 +543,12 @@ fn validate_ticks<'a>(
 }
 
 fn check_ticks(job: Job) {
+    // Ties are valid. A one-tick jump can reverse before the replay ends.
+    validate_submission(5, 5, 5, 5).unwrap();
+    assert!(validate_submission(5, 4, 6, 9).is_err());
+    assert!(validate_submission(5, 7, 6, 9).is_err());
+    assert!(validate_submission(5, 7, 8, 6).is_err());
+
     let trace = [Arrival {
         at: 0,
         job: Job {
@@ -525,19 +563,22 @@ fn check_ticks(job: Job) {
         start,
         end,
     };
+    let fork = &[sample(Step::Fork, 1, 1, 1)][..];
+    assert!(validate_ticks([fork], &trace, 0, 5).is_err());
+    validate_ticks([fork], &trace, 1, 5).unwrap();
     let child = sample(Step::Part(US), 1, 2, 5);
     let sibling = sample(Step::Part(US), 1, 2, 3);
     let join = sample(Step::Join, 5, 5, 5);
     let left = &[child][..];
     let right = &[sibling, join][..];
-    validate_ticks([left, right], &trace, 5).unwrap();
+    validate_ticks([left, right], &trace, 1, 5).unwrap();
     // One tick of skew can disappear in the conversion to nanoseconds.
     let early = &[sibling, sample(Step::Join, 4, 5, 5)][..];
     for workers in [[left, early], [early, left]] {
-        assert!(validate_ticks(workers, &trace, 5).is_err());
+        assert!(validate_ticks(workers, &trace, 1, 5).is_err());
     }
     let overlapping = &[child, sibling, join][..];
-    assert!(validate_ticks([overlapping], &trace, 5).is_err());
+    assert!(validate_ticks([overlapping], &trace, 1, 5).is_err());
 }
 
 pub fn check() {
