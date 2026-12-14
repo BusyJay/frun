@@ -93,18 +93,6 @@ time includes the producer's polling and is reported on Linux and macOS.
 The shared case uses one producer and four consumers. The independent
 case uses four pairs on separate words.
 
-### Comparing scheduler policies
-
-Replay the same open-loop arrivals with a virtual clock and native workers.
-The [scheduling harness](crates/runtime/benches/scheduling/README.md)
-uses synthetic tasks and the private runtime queues. It reports per-class
-latency, slowdown, goodput, service lag and overload recovery.
-
-```sh
-cargo +stable bench -p frun-runtime --bench scheduling -- --case overload --repeat 5 |
-  python3 crates/runtime/benches/scheduling/compare.py -
-```
-
 ### Comparing queue changes
 
 Run the first command on the base revision and the second after the
@@ -124,9 +112,7 @@ owner and one or four thieves. Timing includes retries and excludes
 thread creation. Each run checks the concurrent task count and checksum.
 
 Repeat the comparison on an idle machine. Look for a consistent change
-in the affected cases and check the others for regressions. To exercise
-each queue case once locally, use `-- --test` in place of the baseline
-arguments.
+in the affected cases and check the others for regressions.
 
 ## License
 
