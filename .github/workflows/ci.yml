@@ -20,7 +20,7 @@ jobs:
       - name: Install stable Rust with rustfmt and Clippy
         run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
       - run: cargo +stable fmt --all --check
-      - run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo +stable clippy --workspace --all-targets -- -D warnings
 
   miri:
     name: Miri
@@ -39,7 +39,7 @@ jobs:
       - name: Run library tests with eight seeds
         env:
           MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-strict-provenance -Zmiri-many-seeds=0..8
-        run: cargo miri test --workspace --locked --lib
+        run: cargo miri test --workspace --lib
 
   test:
     name: Test (${{ matrix.os }})
@@ -55,5 +55,5 @@ jobs:
           persist-credentials: false
       - name: Install stable Rust
         run: rustup toolchain install stable --profile minimal --no-self-update
-      - run: cargo +stable test --workspace --locked
-      - run: cargo +stable test --workspace --locked --release
+      - run: cargo +stable test --workspace
+      - run: cargo +stable test --workspace --release

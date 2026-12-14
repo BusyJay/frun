@@ -9,18 +9,18 @@ with repeatable benchmarks.
 
 ## Workspace
 
-- [`frun`](src/lib.rs) is the root package for the runtime. The scheduler
-  and runtime API are still open for design.
-- [`frun-sync`](crates/frun-sync) provides synchronization primitives for
-  futures and blocking threads. It has no dependency on the runtime.
+The root is a virtual Cargo workspace. Applications depend on
+[`frun`](crates/frun), which exposes `frun::sync` and `frun::runtime`.
+The public runtime operations are still under design.
 
-Use `frun_sync::{Wait, WaitWord}` with a direct dependency on `frun-sync`.
-The root package re-exports the same types as `frun::{Wait, WaitWord}`.
+- [`frun-sync`](crates/sync) provides synchronization primitives for
+  futures and blocking threads without a runtime dependency.
+- [`frun-runtime`](crates/runtime) is home to the scheduler and executor.
 
 ## Waiting for a change
 
 ```rust
-use frun_sync::WaitWord;
+use frun::sync::WaitWord;
 use std::{pin::Pin, sync::atomic::Ordering::{Acquire, Release}};
 
 async fn wait_ready(word: Pin<&WaitWord>) {
@@ -42,17 +42,16 @@ either handle to obtain a pinned reference. A blocking thread can use
 Dropping a wait removes its registration and can consume a wake already
 assigned to it.
 
-## Design
-
-- [Project direction](rfcs/0001-project-direction.md)
-- [WaitWord for threads and futures](rfcs/0002-wait-word.md)
-- [Contribution guidelines](AGENTS.md)
-- [RFC template](rfcs/0000-template.md)
-
 ## Development
 
-Use the latest stable Rust toolchain. Both packages are default members
+See the [design proposals](rfcs/) and [contribution guidelines](AGENTS.md).
+
+Use the latest stable Rust toolchain. All packages are default members
 when running Cargo from the workspace root.
+
+Keep `Cargo.lock` local so each clean CI checkout tests the latest
+compatible dependencies. In an existing checkout, run
+`cargo +stable update` before testing to refresh the local resolution.
 
 ```sh
 cargo +stable build
@@ -60,13 +59,12 @@ cargo +stable test
 cargo +stable test -p frun-sync
 ```
 
-Exercise the intrusive queue and stack handoff under Miri with different
-thread interleavings.
+Exercise the library tests under Miri with different thread interleavings.
 
 ```sh
 cargo +nightly miri test -p frun-sync --lib
 MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-strict-provenance -Zmiri-many-seeds=0..8" \
-    cargo +nightly miri test -p frun-sync --lib
+    cargo +nightly miri test --workspace --lib
 ```
 
 The separate allocation test counts calls through Rust's global allocator.
