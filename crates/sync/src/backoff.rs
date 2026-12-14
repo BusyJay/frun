@@ -1,6 +1,49 @@
-//! Adaptive spinning for short handoffs between threads.
+//! Per-operation retries and adaptive spinning for registered waiters.
 
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+
+#[inline]
+fn spin_hints(count: usize) {
+    for _ in 0..count {
+        std::hint::spin_loop();
+    }
+}
+
+/// Local retry state for one contended operation. The caller must
+/// recheck its condition and supply any required memory ordering.
+#[derive(Default)]
+pub struct RetryBackoff {
+    step: u32,
+}
+
+impl RetryBackoff {
+    const LAST_SPIN: u32 = 6;
+
+    /// Saturate one step past the last batch so a later snooze yields.
+    #[inline]
+    fn next_batch(&mut self) -> usize {
+        let step = self.step.min(Self::LAST_SPIN);
+        self.step = step + 1;
+        1 << step
+    }
+
+    /// Retry a contested update without yielding the thread.
+    #[inline]
+    pub fn spin(&mut self) {
+        spin_hints(self.next_batch());
+    }
+
+    /// Wait for a peer to make progress. After the initial spin batches,
+    /// yield on each call until the caller observes progress.
+    #[inline]
+    pub fn snooze(&mut self) {
+        if self.step > Self::LAST_SPIN {
+            std::thread::yield_now();
+        } else {
+            self.spin();
+        }
+    }
+}
 
 const MISS_LIMIT: u8 = 3;
 
@@ -55,9 +98,7 @@ impl<const MAX_BATCH: usize, const BUDGET: usize> Attempt<'_, MAX_BATCH, BUDGET>
                     return true;
                 }
                 let count = batch.min(remaining);
-                for _ in 0..count {
-                    std::hint::spin_loop();
-                }
+                spin_hints(count);
                 remaining -= count;
                 batch = batch.saturating_mul(2).min(MAX_BATCH);
             }
@@ -73,6 +114,27 @@ impl<const MAX_BATCH: usize, const BUDGET: usize> Attempt<'_, MAX_BATCH, BUDGET>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_batches_double_then_saturate() {
+        let mut retry = RetryBackoff::default();
+        for count in [1, 2, 4, 8, 16, 32, 64] {
+            assert_eq!(retry.next_batch(), count);
+        }
+        for _ in 0..3 {
+            assert_eq!(retry.next_batch(), 64);
+            assert_eq!(retry.step, RetryBackoff::LAST_SPIN + 1);
+        }
+    }
+
+    #[test]
+    fn spin_and_snooze_share_only_the_current_retry_budget() {
+        let mut retry = RetryBackoff::default();
+        retry.spin();
+        retry.snooze();
+        assert_eq!(retry.next_batch(), 4);
+        assert_eq!(RetryBackoff::default().next_batch(), 1);
+    }
 
     #[test]
     fn bounded_spins_then_skip_until_next_probe() {

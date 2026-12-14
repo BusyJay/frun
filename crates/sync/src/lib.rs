@@ -6,4 +6,7 @@
 mod backoff;
 mod wait_word;
 
+// Shared with frun-runtime across the crate boundary.
+#[doc(hidden)]
+pub use backoff::RetryBackoff;
 pub use wait_word::{Wait, WaitWord};
