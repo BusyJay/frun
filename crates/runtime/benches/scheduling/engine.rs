@@ -1,0 +1,446 @@
+use super::{
+    BULK, Config, Policy, Task, US,
+    scheduler::{Network, Worker},
+    workload::{Arrival, Job, Step},
+};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeSet, BinaryHeap, HashMap},
+    hint::black_box,
+    sync::{
+        Barrier, OnceLock,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
+    thread::{self, Thread},
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Sample {
+    pub task: Task,
+    pub start: u64,
+    pub end: u64,
+    pub worker: usize,
+}
+
+#[derive(Default)]
+pub struct Data {
+    pub samples: Vec<Sample>,
+    pub rejected: Vec<usize>,
+    pub parks: usize,
+    pub cpu: Option<u64>,
+    pub rounds: u64,
+    pub last_submission: u64,
+}
+
+struct State<'a> {
+    c: &'a Config,
+    trace: &'a [Arrival],
+    policy: Policy,
+    net: Network,
+    children: Vec<AtomicUsize>,
+    live: [AtomicUsize; 2],
+    outstanding: AtomicUsize,
+    threads: OnceLock<Vec<Thread>>,
+    epoch: OnceLock<Instant>,
+}
+
+struct Runner<'a> {
+    queues: Worker<'a>,
+    balance: i128,
+    samples: Vec<Sample>,
+    parks: usize,
+}
+
+impl State<'_> {
+    fn notify(&self, offset: usize, count: usize) {
+        if let Some(threads) = self.threads.get() {
+            for i in 0..count.min(threads.len()) {
+                threads[(offset + i) % threads.len()].unpark();
+            }
+        }
+    }
+
+    fn inject(&self, id: usize, now: u64, rejected: &mut Vec<usize>) {
+        let job = self.trace[id].job;
+        let active = &self.live[job.class];
+        if self.c.limit != 0 && active.load(Relaxed) >= self.c.limit {
+            rejected.push(id);
+            self.outstanding.fetch_sub(1, Relaxed);
+            return;
+        }
+        // One producer increments. Workers only release admission slots.
+        active.fetch_add(1, Relaxed);
+        self.net.push(
+            self.policy.lane(job.class),
+            Task {
+                id,
+                ready: now,
+                step: job.first(),
+            },
+        );
+        self.notify(id, 1);
+    }
+
+    fn pick(&self, w: &mut Runner<'_>) -> Option<Task> {
+        let preferred = usize::from(w.balance > 0);
+        let pop = |owner: &mut Worker<'_>, lane| self.net.pop(owner, lane, self.policy.local());
+        pop(&mut w.queues, preferred).or_else(|| {
+            if self.policy.lane(BULK) == 0 {
+                None
+            } else {
+                pop(&mut w.queues, 1 - preferred)
+            }
+        })
+    }
+
+    fn finish(&self, w: &mut Runner<'_>, s: Sample) {
+        let Task { id, step, .. } = s.task;
+        let job = self.trace[id].job;
+        let lane = self.policy.lane(job.class);
+        if lane == usize::from(w.balance > 0) {
+            let time = i128::from(s.end - s.start);
+            match self.policy {
+                Policy::Weighted | Policy::LocalWeighted => {
+                    w.balance += time * (i128::from(self.c.share) - 100 * lane as i128)
+                }
+                Policy::Turns => w.balance += 1 - 2 * lane as i128,
+                _ => {}
+            }
+        }
+        w.samples.push(s);
+        let mut enqueue = |next| {
+            let task = Task {
+                id,
+                step: next,
+                ready: if matches!(next, Step::Join) {
+                    // A sibling may have finished between the timestamp and
+                    // the decrement that made us responsible for the join.
+                    self.epoch.get().map_or(s.end, |t| elapsed(*t).max(s.end))
+                } else {
+                    s.end
+                },
+            };
+            if self.policy.local() && !job.pingpong {
+                self.net.enqueue(&mut w.queues, lane, task);
+            } else {
+                self.net.push(lane, task);
+            }
+        };
+        match step {
+            Step::Fork => {
+                for _ in 0..job.parts {
+                    enqueue(Step::Part(job.work));
+                }
+                self.notify(s.worker + 1, job.parts);
+            }
+            Step::Part(left) if left > job.slice => {
+                enqueue(Step::Part(left - job.slice));
+                if job.pingpong {
+                    self.notify(s.worker + 1, 1);
+                }
+            }
+            Step::Part(_) if job.parts > 1 && self.children[id].fetch_sub(1, Relaxed) != 1 => {}
+            Step::Part(_) if job.join => {
+                enqueue(Step::Join);
+            }
+            _ => {
+                self.live[job.class].fetch_sub(1, Relaxed);
+                self.outstanding.fetch_sub(1, Relaxed);
+            }
+        }
+    }
+
+    fn simulate(&self, workers: &mut [Runner<'_>], rejected: &mut Vec<usize>) {
+        let mut idle: BTreeSet<_> = (0..workers.len()).collect();
+        let mut running = vec![None; workers.len()];
+        let mut events: BinaryHeap<Reverse<(u64, usize)>> = BinaryHeap::new();
+        let mut next = 0;
+        while next < self.trace.len() || !events.is_empty() {
+            let arrival = self.trace.get(next).map_or(u64::MAX, |a| a.at);
+            let now = events
+                .peek()
+                .map_or(arrival, |&Reverse((end, _))| arrival.min(end));
+            while let Some(&Reverse((end, i))) = events.peek() {
+                if end != now {
+                    break;
+                }
+                events.pop();
+                let s = running[i].take().unwrap();
+                self.finish(&mut workers[i], s);
+                idle.insert(i);
+            }
+            while next < self.trace.len() && self.trace[next].at == now {
+                self.inject(next, now, rejected);
+                next += 1;
+            }
+            while let Some(&i) = idle.first() {
+                // With no concurrent steals a complete search sees every queue.
+                let Some(task) = self.pick(&mut workers[i]) else {
+                    break;
+                };
+                idle.remove(&i);
+                let end = now + self.trace[task.id].job.cost(task.step);
+                running[i] = Some(Sample {
+                    task,
+                    worker: i,
+                    start: now,
+                    end,
+                });
+                events.push(Reverse((end, i)));
+            }
+        }
+    }
+
+    fn native(&self, workers: &mut [Runner<'_>], data: &mut Data, horizon: u64, rounds: u64) {
+        let ready = Barrier::new(workers.len() + 1);
+        thread::scope(|scope| {
+            let handles: Vec<_> = workers
+                .iter_mut()
+                .enumerate()
+                .map(|(i, w)| {
+                    let ready = &ready;
+                    scope.spawn(move || {
+                        ready.wait();
+                        let clock = *self.epoch.wait();
+                        while self.outstanding.load(Relaxed) != 0 {
+                            let Some(task) = self.pick(w) else {
+                                // A miss can be contention. Always retry, including
+                                // when another worker consumed the wake token.
+                                w.parks += 1;
+                                thread::park_timeout(Duration::from_millis(1));
+                                continue;
+                            };
+                            let job = self.trace[task.id].job;
+                            let cost = job.cost(task.step);
+                            let start = elapsed(clock);
+                            if job.sleep {
+                                thread::sleep(Duration::from_nanos(cost));
+                            } else {
+                                compute((rounds * cost / US).max(1));
+                            }
+                            let end = elapsed(clock).max(start + 1);
+                            self.finish(
+                                w,
+                                Sample {
+                                    task,
+                                    worker: i,
+                                    start,
+                                    end,
+                                },
+                            );
+                        }
+                    })
+                })
+                .collect();
+            self.threads
+                .set(handles.iter().map(|h| h.thread().clone()).collect())
+                .unwrap();
+            ready.wait();
+            let cpu = cpu_ns();
+            let clock = *self.epoch.get_or_init(Instant::now);
+            for (id, arrival) in self.trace.iter().enumerate() {
+                wait_until(clock, arrival.at);
+                self.inject(id, elapsed(clock), &mut data.rejected);
+            }
+            data.last_submission = elapsed(clock);
+            wait_until(clock, horizon);
+            self.notify(0, self.c.workers);
+            for handle in handles {
+                handle.join().unwrap();
+            }
+            data.cpu = cpu.zip(cpu_ns()).map(|(a, b)| b.saturating_sub(a));
+        });
+    }
+}
+
+fn elapsed(start: Instant) -> u64 {
+    start.elapsed().as_nanos() as u64
+}
+
+fn wait_until(clock: Instant, target: u64) {
+    loop {
+        let left = target.saturating_sub(elapsed(clock));
+        if left == 0 {
+            return;
+        }
+        if left > 100 * US {
+            thread::sleep(Duration::from_nanos(left - 50 * US));
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+// Fixed work, so descheduling a worker does not count as useful computation.
+#[inline(never)]
+fn compute(rounds: u64) {
+    let mut x = black_box(7u64);
+    for _ in 0..rounds {
+        x = x.rotate_left(13).wrapping_mul(0x9e3779b97f4a7c15);
+    }
+    black_box(x);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn cpu_ns() -> Option<u64> {
+    let mut ts = std::mem::MaybeUninit::uninit();
+    // SAFETY: the output is a writable timespec, read only after success.
+    if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, ts.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: clock_gettime initialized both fields.
+    let ts = unsafe { ts.assume_init() };
+    Some(ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn cpu_ns() -> Option<u64> {
+    None
+}
+
+pub struct Replay<'a> {
+    c: &'a Config,
+    rounds: u64,
+}
+
+impl<'a> Replay<'a> {
+    pub fn new(c: &'a Config, native: bool) -> Self {
+        let rounds = if native && c.rounds != 0 {
+            c.rounds
+        } else if native {
+            let mut timings = [0; 5];
+            for t in &mut timings {
+                let start = Instant::now();
+                compute(1_000_000);
+                *t = elapsed(start).max(1);
+            }
+            timings.sort();
+            (1_000_000 * US / timings[2]).max(1)
+        } else {
+            0
+        };
+        Self { c, rounds }
+    }
+
+    pub fn execute(&self, trace: &[Arrival], policy: Policy, horizon: u64) -> Data {
+        let (net, owners) = Network::new(self.c.workers);
+        let state = State {
+            c: self.c,
+            trace,
+            policy,
+            net,
+            children: trace
+                .iter()
+                .map(|a| AtomicUsize::new(a.job.parts))
+                .collect(),
+            live: [AtomicUsize::new(0), AtomicUsize::new(0)],
+            outstanding: AtomicUsize::new(trace.len()),
+            threads: OnceLock::new(),
+            epoch: OnceLock::new(),
+        };
+        let mut workers: Vec<_> = owners
+            .into_iter()
+            .enumerate()
+            .map(|(i, owner)| Runner {
+                queues: state.net.worker(owner, i),
+                balance: 0,
+                samples: vec![],
+                parks: 0,
+            })
+            .collect();
+        let mut data = Data {
+            rounds: self.rounds,
+            ..Data::default()
+        };
+        if self.rounds == 0 {
+            state.simulate(&mut workers, &mut data.rejected);
+        } else {
+            state.native(&mut workers, &mut data, horizon, self.rounds);
+        }
+        assert_eq!(state.outstanding.load(Relaxed), 0);
+        for worker in workers {
+            data.samples.extend(worker.samples);
+            data.parks += worker.parks;
+        }
+        data
+    }
+
+    pub fn solo(&self, trace: &[Arrival]) -> HashMap<Job, u64> {
+        let mut result = HashMap::new();
+        for a in trace {
+            result.entry(a.job).or_insert_with(|| {
+                let mut times = [0; 3];
+                for t in &mut times {
+                    let data = self.execute(&[Arrival { at: 0, job: a.job }], Policy::Fifo, 0);
+                    *t = data.samples.iter().map(|s| s.end).max().unwrap();
+                }
+                times.sort();
+                times[1]
+            });
+        }
+        result
+    }
+}
+
+pub fn check() {
+    use super::workload::trace;
+    let c = Config {
+        workers: 1,
+        duration_ms: 8,
+        load: 100,
+        ..Config::default()
+    };
+    let input = trace(&c, "mixed").unwrap();
+    let replay = Replay::new(&c, false);
+    let run = || replay.execute(&input, Policy::Weighted, 0);
+    let a = run();
+    let b = run();
+    assert_eq!(a.samples.len(), b.samples.len());
+    for (x, y) in a.samples.iter().zip(b.samples) {
+        assert_eq!((x.task.id, x.start, x.end), (y.task.id, y.start, y.end));
+    }
+    let job = input[0].job;
+    let same = [Arrival { at: 0, job }; 4];
+    let c = Config { limit: 2, ..c };
+    let data = Replay::new(&c, false).execute(&same, Policy::Fifo, 0);
+    assert_eq!(data.rejected, [2, 3]);
+    assert_eq!(data.samples[1].end, 2 * job.work);
+
+    // With one worker and a full backlog, 25 us of responsive work
+    // selects a 100 us bulk poll. The next twelve short polls repay it.
+    let c = Config {
+        workers: 1,
+        ..Config::default()
+    };
+    let replay = Replay::new(&c, false);
+    let mut arrivals = vec![Arrival { at: 0, job }; 32];
+    let bulk = input.iter().find(|a| a.job.class == BULK).unwrap().job;
+    arrivals.push(Arrival { at: 0, job: bulk });
+    for (policy, positions) in [
+        (Policy::Weighted, [1, 14]),
+        (Policy::Turns, [1, 3]),
+        (Policy::ShortFirst, [32, 33]),
+    ] {
+        let data = replay.execute(&arrivals, policy, 0);
+        let actual: Vec<_> = data
+            .samples
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, s)| (s.task.id == 32).then_some(idx))
+            .take(2)
+            .collect();
+        assert_eq!(actual, positions);
+    }
+
+    // A local self-waker keeps an external arrival waiting until it
+    // finishes. FIFO returns to the injector at the next poll boundary.
+    let arrivals = [Arrival { at: 0, job: bulk }, Arrival { at: US, job }];
+    for (policy, expected) in [(Policy::Fifo, bulk.slice), (Policy::Local, bulk.work)] {
+        let data = replay.execute(&arrivals, policy, 0);
+        assert_eq!(
+            data.samples.iter().find(|s| s.task.id == 1).unwrap().start,
+            expected
+        );
+    }
+}

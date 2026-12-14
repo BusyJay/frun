@@ -23,6 +23,10 @@ jobs:
       - run: cargo +stable clippy --workspace --all-targets -- -D warnings
       - name: Smoke-test queue benchmarks
         run: cargo +stable bench -p frun-runtime --bench queues -- --test
+      - name: Check scheduling replay and comparison
+        run: |
+          cargo +stable bench -p frun-runtime --bench scheduling -- --test > scheduling.csv
+          python3 crates/runtime/benches/scheduling/compare.py scheduling.csv
       - name: Model local and global queue interleavings
         env:
           RUSTFLAGS: --cfg frun_loom

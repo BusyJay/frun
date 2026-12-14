@@ -21,5 +21,12 @@ criterion = { version = "0.8", default-features = false, features = ["cargo_benc
 name = "queues"
 harness = false
 
+[[bench]]
+name = "scheduling"
+harness = false
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+libc = "0.2"
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(frun_loom)", "cfg(frun_queue_narrow)"] }
