@@ -4,7 +4,7 @@ Run from the workspace root with stable Rust. The optional comparison
 script needs Python 3.9+ and only the standard library.
 
 ```sh
-cargo +stable bench -p frun-runtime --bench scheduling -- --test > smoke.csv
+cargo +stable test -p frun-runtime --bench scheduling -- --test
 cargo +stable bench -p frun-runtime --bench scheduling -- --clock-check
 cargo +stable bench -p frun-runtime --bench scheduling -- --case overload --repeat 5 > overload.csv
 python3 crates/runtime/benches/scheduling/compare.py overload.csv
@@ -195,5 +195,7 @@ latencies refer to logical requests except for poll and wait metrics.
   summing these columns across classes. Simulation has zero compute
   rounds and an empty CPU column.
 
-`--test` runs deterministic checks and a small matrix across all policies,
-cases and engines. It has no wall-clock performance threshold.
+CI uses `--test` for clock ordering, simulation, metric and worker
+correctness checks. This mode skips clock calibration, performance
+measurements and CSV output. To run the full matrix locally, use
+`--case all --workers 2 --duration-ms 12` with the scheduling benchmark.

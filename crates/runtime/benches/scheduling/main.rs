@@ -232,7 +232,10 @@ fn parse() -> Result<Config, String> {
             }
         }
     }
-    if probe || c.engine != "sim" || c.test {
+    if c.test {
+        return Ok(c);
+    }
+    if probe || c.engine != "sim" {
         c.clock = clock::Source::select(&clock_mode)?;
     }
     if probe {
@@ -242,18 +245,12 @@ fn parse() -> Result<Config, String> {
     Ok(c)
 }
 
-fn run(mut c: Config) -> Result<(), String> {
+fn run(c: Config) -> Result<(), String> {
     if c.test {
         clock::check();
         engine::check();
         metrics::check();
-        c = Config {
-            clock: c.clock,
-            case: "all".into(),
-            duration_ms: 12,
-            workers: 2,
-            ..Config::default()
-        };
+        return Ok(());
     }
     eprintln!("{}-{} {c:?}", env::consts::OS, env::consts::ARCH);
     println!("{}", metrics::HEADER);

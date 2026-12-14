@@ -581,6 +581,41 @@ fn check_ticks(job: Job) {
     assert!(validate_ticks([overlapping], &trace, 1, 5).is_err());
 }
 
+fn check_native(job: Job) {
+    // Force one continuation per admitted request. Do not assume how
+    // many requests the workers finish while the submitter is active.
+    let config = Config {
+        workers: 2,
+        limit: 1,
+        rounds: 1,
+        ..Config::default()
+    };
+    let job = Job {
+        work: 2 * US,
+        slice: US,
+        ..job
+    };
+    let arrivals = [Arrival { at: 0, job }; 8];
+    let mut data = Replay::new(&config, true)
+        .execute(&arrivals, Policy::Local, 0)
+        .unwrap();
+    // Samples are collected in worker order, including equal timestamps.
+    data.samples
+        .sort_by_key(|s| (s.task.id, s.task.step != job.first()));
+    let mut polls = data.samples.iter();
+    let mut previous_end = 0;
+    for id in (0..arrivals.len()).filter(|id| !data.rejected.contains(id)) {
+        let first = polls.next().unwrap();
+        let second = polls.next().unwrap();
+        assert_eq!((first.task.id, first.task.step), (id, job.first()));
+        assert_eq!((second.task.id, second.task.step), (id, Step::Part(US)));
+        assert!(previous_end <= first.task.ready);
+        assert_eq!(first.end, second.task.ready);
+        previous_end = second.end;
+    }
+    assert!(!data.samples.is_empty() && polls.next().is_none());
+}
+
 pub fn check() {
     // A partially started pool must join even if no start signal is sent.
     thread::scope(|scope| {
@@ -622,6 +657,7 @@ pub fn check() {
     }
     let job = input[0].job;
     check_ticks(job);
+    check_native(job);
     let same = [Arrival { at: 0, job }; 4];
     let c = Config { limit: 2, ..c };
     let data = Replay::new(&c, false)

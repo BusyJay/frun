@@ -101,8 +101,8 @@ uses synthetic tasks and the private runtime queues. It reports per-class
 latency, slowdown, goodput, service lag and overload recovery.
 
 ```sh
-cargo +stable bench -p frun-runtime --bench scheduling -- --case overload --repeat 5 > scheduling.csv
-python3 crates/runtime/benches/scheduling/compare.py scheduling.csv
+cargo +stable bench -p frun-runtime --bench scheduling -- --case overload --repeat 5 |
+  python3 crates/runtime/benches/scheduling/compare.py -
 ```
 
 ### Comparing queue changes
@@ -124,8 +124,9 @@ owner and one or four thieves. Timing includes retries and excludes
 thread creation. Each run checks the concurrent task count and checksum.
 
 Repeat the comparison on an idle machine. Look for a consistent change
-in the affected cases and check the others for regressions. CI runs each
-case once with `--test` and has no timing threshold.
+in the affected cases and check the others for regressions. To exercise
+each queue case once locally, use `-- --test` in place of the baseline
+arguments.
 
 ## License
 
