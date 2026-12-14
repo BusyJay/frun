@@ -1,7 +1,9 @@
 # Scheduler evaluation
 
-Run from the workspace root with stable Rust. The optional comparison
-script needs Python 3.9+ and only the standard library.
+Run from the workspace root with stable Rust. Cargo supplies the
+`--bench` flag automatically. Include it when invoking the compiled
+binary directly. The optional comparison script needs Python 3.9+ and
+only the standard library.
 
 ```sh
 cargo +stable bench -p frun-runtime --bench scheduling -- --clock-check

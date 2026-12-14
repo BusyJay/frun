@@ -273,9 +273,9 @@ fn run(c: Config) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    // Cargo bench supplies --bench even for the default workload.
-    // Skip the argument-free invocation from cargo test --all-targets.
-    if env::args_os().len() == 1 {
+    // Cargo test can forward filters and libtest flags to this binary.
+    // Only parse workload options when Cargo requests a benchmark run.
+    if !env::args_os().skip(1).any(|arg| arg == "--bench") {
         return ExitCode::SUCCESS;
     }
     match parse().and_then(run) {
