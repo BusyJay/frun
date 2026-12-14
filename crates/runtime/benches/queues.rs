@@ -36,12 +36,23 @@ mod scheduler {
                 local.pop().unwrap()
             })
         });
-        group.bench_function("local_front", |b| {
+        group.bench_function("local_front_empty", |b| {
             let (mut local, _) = LocalQueue::new(CAPACITY).unwrap();
             b.iter(|| {
                 local.try_push_front(black_box(1usize)).unwrap();
                 local.pop().unwrap()
             })
+        });
+        group.bench_function("local_front_nonempty", |b| {
+            let (mut local, _) = LocalQueue::new(CAPACITY).unwrap();
+            // Each owner pop leaves the front insertion for the next round.
+            local.try_push(0).unwrap();
+            b.iter(|| {
+                local.try_push_front(black_box(1usize)).unwrap();
+                local.pop().unwrap()
+            });
+            assert_eq!(local.pop(), Some(1));
+            assert_eq!(local.pop(), None);
         });
         group.bench_function("local_nonempty", |b| {
             let (mut local, _) = LocalQueue::new(CAPACITY).unwrap();
