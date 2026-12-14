@@ -30,7 +30,7 @@ fn publish(flag: Pin<&WaitWord>) {
 }
 ```
 
-Create the shared flag with `let flag = Arc::pin(WaitWord::new(0));`.
+Create the shared flag with `let flag = std::sync::Arc::pin(WaitWord::new(0));`.
 Pass `flag.as_ref()` to either function. On a blocking thread, replace
 `flag.wait(0).await` in the loop with `flag.wait_blocking(0)`.
 
