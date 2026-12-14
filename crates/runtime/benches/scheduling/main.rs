@@ -174,10 +174,9 @@ fn parse() -> Result<Config, String> {
     let mut c = Config::default();
     let mut clock_mode = String::from("auto");
     let mut probe = false;
-    let mut args = env::args().skip(1);
+    let mut args = env::args().skip(1).filter(|arg| arg != "--bench");
     while let Some(flag) = args.next() {
         match flag.as_str() {
-            "--bench" => continue,
             "--clock-check" => {
                 probe = true;
                 continue;
@@ -273,9 +272,19 @@ fn run(c: Config) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    // Cargo test can forward filters and libtest flags to this binary.
-    // Only parse workload options when Cargo requests a benchmark run.
-    if !env::args_os().skip(1).any(|arg| arg == "--bench") {
+    // Cargo appends --bench even for package-wide filters and list or
+    // test requests. Only a leading positional argument is a filter.
+    let mut bench = false;
+    for (index, arg) in env::args_os().skip(1).enumerate() {
+        if arg == "--test"
+            || arg == "--list"
+            || (index == 0 && !arg.to_string_lossy().starts_with('-'))
+        {
+            return ExitCode::SUCCESS;
+        }
+        bench |= arg == "--bench";
+    }
+    if !bench {
         return ExitCode::SUCCESS;
     }
     match parse().and_then(run) {
