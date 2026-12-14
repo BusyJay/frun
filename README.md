@@ -57,6 +57,8 @@ compatible dependencies. In an existing checkout, run
 cargo +stable build
 cargo +stable test
 cargo +stable test -p frun-sync
+RUSTFLAGS="--cfg frun_loom" cargo +stable test -p frun-runtime --release --lib
+RUSTFLAGS="--cfg frun_queue_narrow" cargo +stable test -p frun-runtime --lib
 ```
 
 Exercise the library tests under Miri with different thread interleavings.

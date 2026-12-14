@@ -6,3 +6,12 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 description = "Runtime and work-stealing scheduler for frun."
+
+[dependencies]
+crossbeam-utils = "0.8"
+
+[target.'cfg(frun_loom)'.dependencies]
+loom = "0.7"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(frun_loom)", "cfg(frun_queue_narrow)"] }
