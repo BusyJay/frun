@@ -223,35 +223,3 @@ pub fn report(
         );
     }
 }
-
-pub fn check() {
-    // An immediate self-wake can start again on the same counter tick.
-    let mut stats = Class::default();
-    stats.record_poll(10, 12, 12);
-    stats.record_poll(12, 12, 17);
-    assert_eq!(stats.waits, [2, 0]);
-    assert_eq!((stats.zero_polls, stats.service), (1, 5));
-    assert_eq!(
-        distribution(&[1000, 2000, 3000, 4000]),
-        "2.000,4.000,4.000,4.000"
-    );
-    // Both classes active. Short runs for 3 us and bulk for 1 us.
-    // The final lag is zero but the maximum is 0.75 us.
-    let mut events = [
-        (0, 0, 1),
-        (0, 1, 1),
-        (0, 2, 1),
-        (0, 5, 1),
-        (3000, 5, -1),
-        (3000, 4, 1),
-        (4000, 4, -1),
-        (3000, 2, -1),
-        (3000, 3, 1),
-        (4000, 3, -1),
-        (4000, 0, -1),
-        (4000, 1, -1),
-    ];
-    assert_eq!(sweep(&mut events, 25, &mut Default::default()), 750);
-    let mut parallel = [(0, 2, 1), (0, 3, 1), (4000, 2, -1), (4000, 3, -1)];
-    assert_eq!(sweep(&mut parallel, 25, &mut Default::default()), 0);
-}

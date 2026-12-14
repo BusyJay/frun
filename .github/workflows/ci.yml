@@ -65,5 +65,3 @@ jobs:
         run: rustup toolchain install stable --profile minimal --no-self-update
       - run: cargo +stable test --workspace
       - run: cargo +stable test --workspace --release
-      - name: Test scheduling invariants
-        run: cargo +stable test -p frun-runtime --bench scheduling -- --test

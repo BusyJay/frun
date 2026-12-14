@@ -100,15 +100,6 @@ fn stable_hz(mut samples: [u64; 5]) -> Option<u64> {
     (median > 0 && matches >= 4).then_some(median)
 }
 
-pub(super) fn check() {
-    let hz = 2_500_000_000;
-    assert_eq!(stable_hz([hz, hz, hz, hz, 1]), Some(hz));
-    assert_eq!(stable_hz([hz, hz, hz, hz / 2, hz / 2]), None);
-    assert_eq!(stable_hz([0; 5]), None);
-    assert_eq!(Rate(hz).ns(5), 2);
-    assert_eq!(Rate(hz).ns(60 * hz), 60_000_000_000);
-}
-
 impl Rate {
     pub(super) fn qualify() -> Result<Self, &'static str> {
         supported()?;

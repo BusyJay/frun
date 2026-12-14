@@ -11,7 +11,6 @@ cargo +stable fmt --all --check
 cargo +stable clippy --workspace --all-targets -- -D warnings
 cargo +stable test --workspace
 cargo +stable test --workspace --release
-cargo +stable test -p frun-runtime --bench scheduling -- --test
 ```
 
 Check queue interleavings with Loom, exercise narrow cursors, and run

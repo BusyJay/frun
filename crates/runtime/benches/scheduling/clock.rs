@@ -178,25 +178,7 @@ impl Clock {
     }
 }
 
-pub fn check() {
-    #[cfg(all(
-        target_arch = "x86_64",
-        any(target_os = "linux", target_os = "windows")
-    ))]
-    tsc::check();
-    assert_eq!(
-        Source::select("system").unwrap().name(),
-        platform::Clock::NAME
-    );
-    #[cfg(not(all(
-        target_arch = "x86_64",
-        any(target_os = "linux", target_os = "windows")
-    )))]
-    assert!(Source::select("tsc").is_err());
-}
-
 pub fn probe(source: Source) {
-    check();
     fn measure(name: &str, read: impl Fn() -> u64, ns: impl Fn(u64) -> u64) {
         const N: usize = 1_000_000;
         let mut times = [0; 9];

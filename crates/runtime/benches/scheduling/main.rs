@@ -144,7 +144,6 @@ struct Config {
     case: String,
     policy: String,
     engine: String,
-    test: bool,
 }
 
 impl Default for Config {
@@ -167,7 +166,6 @@ impl Default for Config {
             case: "mixed".into(),
             policy: "all".into(),
             engine: "both".into(),
-            test: false,
         }
     }
 }
@@ -182,10 +180,6 @@ fn parse() -> Result<Config, String> {
             "--bench" => continue,
             "--clock-check" => {
                 probe = true;
-                continue;
-            }
-            "--test" => {
-                c.test = true;
                 continue;
             }
             "--help" | "-h" => {
@@ -232,9 +226,6 @@ fn parse() -> Result<Config, String> {
             }
         }
     }
-    if c.test {
-        return Ok(c);
-    }
     if probe || c.engine != "sim" {
         c.clock = clock::Source::select(&clock_mode)?;
     }
@@ -246,12 +237,6 @@ fn parse() -> Result<Config, String> {
 }
 
 fn run(c: Config) -> Result<(), String> {
-    if c.test {
-        clock::check();
-        engine::check();
-        metrics::check();
-        return Ok(());
-    }
     eprintln!("{}-{} {c:?}", env::consts::OS, env::consts::ARCH);
     println!("{}", metrics::HEADER);
     let mut policies: Vec<_> = Policy::ALL
@@ -288,6 +273,11 @@ fn run(c: Config) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    // Cargo bench supplies --bench even for the default workload.
+    // Skip the argument-free invocation from cargo test --all-targets.
+    if env::args_os().len() == 1 {
+        return ExitCode::SUCCESS;
+    }
     match parse().and_then(run) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {

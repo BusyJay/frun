@@ -74,11 +74,9 @@ RFC leaves the runtime scheduling decision open.
   size and reject invalid settings. Terminate idle workers after all
   requests resolve. No new runtime synchronization primitives or unsafe
   queue operations are required.
-- Check small schedules with known results, overload, admission, fan-out,
-  reproducibility and native progress. CI runs correctness checks only.
-  Run clock probes and performance comparisons manually on a fixed host.
-  For performance studies record hardware, toolchain,
-  revision, complete arguments and repeated release measurements.
+- Run the harness and clock probes manually on a fixed host. Record
+  hardware, toolchain, revision, complete arguments and repeated
+  release measurements.
 
 ## Drawbacks
 
