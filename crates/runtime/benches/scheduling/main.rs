@@ -1,4 +1,5 @@
 //! Open-loop scheduler evaluation. See README.md for the measurement contract.
+mod clock;
 mod engine;
 mod metrics;
 mod workload;
@@ -175,6 +176,10 @@ fn parse() -> Result<Config, String> {
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--bench" => continue,
+            "--clock-check" => {
+                clock::probe();
+                std::process::exit(0);
+            }
             "--test" => {
                 c.test = true;
                 continue;
@@ -257,10 +262,10 @@ fn run(mut c: Config) -> Result<(), String> {
                 continue;
             }
             let replay = engine::Replay::new(&c, engine == "native");
-            let solo = replay.solo(&trace);
+            let solo = replay.solo(&trace)?;
             for run in 1..=c.repeat {
                 for &policy in &policies {
-                    let data = replay.execute(&trace, policy, horizon);
+                    let data = replay.execute(&trace, policy, horizon)?;
                     let label = format!("{case},{engine},{},{run}", policy.name());
                     metrics::report(&c, &trace, &solo, data, horizon, &label);
                 }

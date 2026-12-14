@@ -27,7 +27,7 @@ def read_runs(stream):
 
 
 def signature(run):
-    fields = ("workers", "duration_ms", "load_pct", "bulk_pct", "share_pct",
+    fields = ("clock", "workers", "duration_ms", "load_pct", "bulk_pct", "share_pct",
               "limit", "rounds_per_us", "offered", "slo_us", "work_us",
               "slice_us", "parts")
     return {name: tuple(row[k] for k in fields) for name, row in run.items()}

@@ -5,6 +5,7 @@ script needs Python 3.9+ and only the standard library.
 
 ```sh
 cargo +stable bench -p frun-runtime --bench scheduling -- --test > smoke.csv
+cargo +stable bench -p frun-runtime --bench scheduling -- --clock-check
 cargo +stable bench -p frun-runtime --bench scheduling -- --case overload --repeat 5 > overload.csv
 python3 crates/runtime/benches/scheduling/compare.py overload.csv
 python3 crates/runtime/benches/scheduling/compare.py overload.csv --require-slo --max-reject-pct 1
@@ -65,7 +66,8 @@ Use smaller traces when memory is constrained.
 | fanout, fanin | Bulk forks, respectively without or with a final join step |
 | steal | One fork at time zero. Local policies concentrate the children on one owner up to its capacity |
 
-A fork and an explicit join each cost one nominal µs. Divide bulk work
+A fork and an explicit join each cost one nominal µs. Parallel cases
+retain their fork even with `--parts 1`. Divide bulk work
 evenly among children, rounding up to whole nanoseconds. Admission counts
 the entire query once and releases its slot after all children and any
 join. Rejected requests never enter a queue. The arrival window sets
@@ -89,8 +91,10 @@ the batch size for spawn. Steal ignores load and duration.
 The two engines share queues, selection, admission and task transitions.
 The simulator processes completions in worker order, submissions and
 then dispatches at each timestamp. The native engine uses OS threads,
-a separate submitter, explicit notifications and a 1 ms timed retry
-on misses. It executes a fixed number of integer operations for CPU work.
+a separate submitter and a list of idle workers. Workers register before
+their last work check. Publishers notify registered sleepers, with a 1 ms
+retry for missed work or contention. The engine executes a fixed number
+of integer operations for CPU work.
 It calibrates once per case from five samples unless given `--rounds`.
 Use the same recorded rounds, machine, stable toolchain, release flags,
 workload and worker count for comparisons between revisions. Record
@@ -102,6 +106,28 @@ real Waker, I/O driver or production parking algorithm is measured.
 The virtual clock assigns no cost to scheduling. Native occupancy includes
 OS descheduling. Blocking steps consume a worker even in simulation.
 Use the separate queue benchmarks to study raw transfer costs.
+
+## Native timing
+
+Run `--clock-check` on the benchmark machine. It reports the median cost
+per read across nine batches of one million reads, including loop overhead.
+A separate pass counts equal readings and reports the smallest observed
+positive difference in nanoseconds. This is a sampling diagnostic. Read
+cost, clock granularity and measurement accuracy are distinct.
+
+The submitter and workers share one monotonic origin. On macOS the hot
+path reads [Mach absolute time](https://developer.apple.com/library/archive/qa/qa1398/_index.html).
+The worker balance uses native ticks. Only arrival pacing and reporting
+need the timebase conversion. On other platforms the harness uses
+[Instant](https://doc.rust-lang.org/std/time/struct.Instant.html) so
+the OS can choose a counter valid across cores. The clock check includes
+the previous Instant path on macOS for comparison.
+
+Admission precedes the first ready timestamp. Consecutive observations
+may have the same value, even across a self-wake. The CSV identifies
+the `clock` and counts `zero_polls` per class. These polls add no measured
+service. If ties are frequent, increase the work per step before drawing
+conclusions about timing or time-weighted scheduling.
 
 ## Reading the CSV
 

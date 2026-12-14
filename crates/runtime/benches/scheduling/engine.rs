@@ -1,5 +1,6 @@
 use super::{
     BULK, Config, Policy, Task, US,
+    clock::Clock,
     scheduler::{Network, Worker},
     workload::{Arrival, Job, Step},
 };
@@ -8,8 +9,9 @@ use std::{
     collections::{BTreeSet, BinaryHeap, HashMap},
     hint::black_box,
     sync::{
-        Barrier, OnceLock,
+        Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering::Relaxed},
+        mpsc,
     },
     thread::{self, Thread},
     time::{Duration, Instant},
@@ -20,7 +22,6 @@ pub struct Sample {
     pub task: Task,
     pub start: u64,
     pub end: u64,
-    pub worker: usize,
 }
 
 #[derive(Default)]
@@ -42,7 +43,8 @@ struct State<'a> {
     live: [AtomicUsize; 2],
     outstanding: AtomicUsize,
     threads: OnceLock<Vec<Thread>>,
-    epoch: OnceLock<Instant>,
+    idle: Mutex<Vec<usize>>,
+    epoch: OnceLock<Clock>,
 }
 
 struct Runner<'a> {
@@ -53,15 +55,45 @@ struct Runner<'a> {
 }
 
 impl State<'_> {
-    fn notify(&self, offset: usize, count: usize) {
+    fn notify(&self, count: usize) {
         if let Some(threads) = self.threads.get() {
-            for i in 0..count.min(threads.len()) {
-                threads[(offset + i) % threads.len()].unpark();
+            let mut idle = self.idle.lock().unwrap();
+            for _ in 0..count {
+                let Some(i) = idle.pop() else { break };
+                threads[i].unpark();
             }
         }
     }
 
-    fn inject(&self, id: usize, now: u64, rejected: &mut Vec<usize>) {
+    fn next_native(&self, i: usize, w: &mut Runner<'_>) -> Option<Task> {
+        loop {
+            if self.outstanding.load(Relaxed) == 0 {
+                return None;
+            }
+            if let Some(task) = self.pick(w) {
+                return Some(task);
+            }
+
+            // Register before the final search. Earlier publications are
+            // visible after taking the lock. A later notifier can remove
+            // this entry and leave a token even before the thread parks.
+            self.idle.lock().unwrap().push(i);
+            let task = self.pick(w);
+            if task.is_none() && self.outstanding.load(Relaxed) != 0 {
+                w.parks += 1;
+                thread::park_timeout(Duration::from_millis(1));
+            }
+            let mut idle = self.idle.lock().unwrap();
+            if let Some(pos) = idle.iter().position(|&id| id == i) {
+                idle.swap_remove(pos);
+            }
+            if task.is_some() {
+                return task;
+            }
+        }
+    }
+
+    fn inject(&self, id: usize, rejected: &mut Vec<usize>) {
         let job = self.trace[id].job;
         let active = &self.live[job.class];
         if self.c.limit != 0 && active.load(Relaxed) >= self.c.limit {
@@ -71,15 +103,21 @@ impl State<'_> {
         }
         // One producer increments. Workers only release admission slots.
         active.fetch_add(1, Relaxed);
+        // Timestamp only after admission. A prior request may have released
+        // the last slot while the producer was waiting to acquire it.
+        let ready = self
+            .epoch
+            .get()
+            .map_or(self.trace[id].at, |clock| clock.read());
         self.net.push(
             self.policy.lane(job.class),
             Task {
                 id,
-                ready: now,
+                ready,
                 step: job.first(),
             },
         );
-        self.notify(id, 1);
+        self.notify(1);
     }
 
     fn pick(&self, w: &mut Runner<'_>) -> Option<Task> {
@@ -116,7 +154,7 @@ impl State<'_> {
                 ready: if matches!(next, Step::Join) {
                     // A sibling may have finished between the timestamp and
                     // the decrement that made us responsible for the join.
-                    self.epoch.get().map_or(s.end, |t| elapsed(*t).max(s.end))
+                    self.epoch.get().map_or(s.end, |clock| clock.read())
                 } else {
                     s.end
                 },
@@ -132,15 +170,15 @@ impl State<'_> {
                 for _ in 0..job.parts {
                     enqueue(Step::Part(job.work));
                 }
-                self.notify(s.worker + 1, job.parts);
+                self.notify(job.parts);
             }
             Step::Part(left) if left > job.slice => {
                 enqueue(Step::Part(left - job.slice));
                 if job.pingpong {
-                    self.notify(s.worker + 1, 1);
+                    self.notify(1);
                 }
             }
-            Step::Part(_) if job.parts > 1 && self.children[id].fetch_sub(1, Relaxed) != 1 => {}
+            Step::Part(_) if job.fork && self.children[id].fetch_sub(1, Relaxed) != 1 => {}
             Step::Part(_) if job.join => {
                 enqueue(Step::Join);
             }
@@ -171,7 +209,7 @@ impl State<'_> {
                 idle.insert(i);
             }
             while next < self.trace.len() && self.trace[next].at == now {
-                self.inject(next, now, rejected);
+                self.inject(next, rejected);
                 next += 1;
             }
             while let Some(&i) = idle.first() {
@@ -183,7 +221,6 @@ impl State<'_> {
                 let end = now + self.trace[task.id].job.cost(task.step);
                 running[i] = Some(Sample {
                     task,
-                    worker: i,
                     start: now,
                     end,
                 });
@@ -192,75 +229,78 @@ impl State<'_> {
         }
     }
 
-    fn native(&self, workers: &mut [Runner<'_>], data: &mut Data, horizon: u64, rounds: u64) {
-        let ready = Barrier::new(workers.len() + 1);
+    fn native(
+        &self,
+        workers: &mut [Runner<'_>],
+        data: &mut Data,
+        horizon: u64,
+        rounds: u64,
+    ) -> Result<(), String> {
         thread::scope(|scope| {
-            let handles: Vec<_> = workers
-                .iter_mut()
-                .enumerate()
-                .map(|(i, w)| {
-                    let ready = &ready;
-                    scope.spawn(move || {
-                        ready.wait();
-                        let clock = *self.epoch.wait();
-                        while self.outstanding.load(Relaxed) != 0 {
-                            let Some(task) = self.pick(w) else {
-                                // A miss can be contention. Always retry, including
-                                // when another worker consumed the wake token.
-                                w.parks += 1;
-                                thread::park_timeout(Duration::from_millis(1));
-                                continue;
-                            };
+            // Each worker sends a private start channel. If any spawn fails,
+            // dropping the receiver and its queued senders cancels the rest.
+            let (ready, arrivals) = mpsc::channel();
+            let mut handles = Vec::with_capacity(workers.len());
+            for (i, w) in workers.iter_mut().enumerate() {
+                let ready = ready.clone();
+                let handle = thread::Builder::new()
+                    .spawn_scoped(scope, move || {
+                        let Some(clock) = await_start(ready) else {
+                            return;
+                        };
+                        while let Some(task) = self.next_native(i, w) {
                             let job = self.trace[task.id].job;
                             let cost = job.cost(task.step);
-                            let start = elapsed(clock);
+                            let start = clock.read();
                             if job.sleep {
                                 thread::sleep(Duration::from_nanos(cost));
                             } else {
                                 compute((rounds * cost / US).max(1));
                             }
-                            let end = elapsed(clock).max(start + 1);
-                            self.finish(
-                                w,
-                                Sample {
-                                    task,
-                                    worker: i,
-                                    start,
-                                    end,
-                                },
-                            );
+                            let end = clock.read();
+                            self.finish(w, Sample { task, start, end });
                         }
                     })
-                })
-                .collect();
+                    .map_err(|e| format!("failed to spawn worker {i}: {e}"))?;
+                handles.push(handle);
+            }
+            drop(ready);
+            let starts: Vec<_> = arrivals.into_iter().collect();
+            assert_eq!(starts.len(), handles.len());
             self.threads
                 .set(handles.iter().map(|h| h.thread().clone()).collect())
                 .unwrap();
-            ready.wait();
             let cpu = cpu_ns();
-            let clock = *self.epoch.get_or_init(Instant::now);
+            let clock = *self.epoch.get_or_init(Clock::new);
+            for start in starts {
+                start.send(clock).unwrap();
+            }
             for (id, arrival) in self.trace.iter().enumerate() {
                 wait_until(clock, arrival.at);
-                self.inject(id, elapsed(clock), &mut data.rejected);
+                self.inject(id, &mut data.rejected);
             }
-            data.last_submission = elapsed(clock);
+            data.last_submission = clock.ns(clock.read());
             wait_until(clock, horizon);
-            self.notify(0, self.c.workers);
+            self.notify(self.c.workers);
             for handle in handles {
                 handle.join().unwrap();
             }
             data.cpu = cpu.zip(cpu_ns()).map(|(a, b)| b.saturating_sub(a));
-        });
+            Ok(())
+        })
     }
 }
 
-fn elapsed(start: Instant) -> u64 {
-    start.elapsed().as_nanos() as u64
+fn await_start(ready: mpsc::Sender<mpsc::Sender<Clock>>) -> Option<Clock> {
+    let (start, clock) = mpsc::channel();
+    ready.send(start).ok()?;
+    drop(ready);
+    clock.recv().ok()
 }
 
-fn wait_until(clock: Instant, target: u64) {
+fn wait_until(clock: Clock, target: u64) {
     loop {
-        let left = target.saturating_sub(elapsed(clock));
+        let left = target.saturating_sub(clock.ns(clock.read()));
         if left == 0 {
             return;
         }
@@ -313,7 +353,7 @@ impl<'a> Replay<'a> {
             for t in &mut timings {
                 let start = Instant::now();
                 compute(1_000_000);
-                *t = elapsed(start).max(1);
+                *t = (start.elapsed().as_nanos() as u64).max(1);
             }
             timings.sort();
             (1_000_000 * US / timings[2]).max(1)
@@ -323,7 +363,7 @@ impl<'a> Replay<'a> {
         Self { c, rounds }
     }
 
-    pub fn execute(&self, trace: &[Arrival], policy: Policy, horizon: u64) -> Data {
+    pub fn execute(&self, trace: &[Arrival], policy: Policy, horizon: u64) -> Result<Data, String> {
         let (net, owners) = Network::new(self.c.workers);
         let state = State {
             c: self.c,
@@ -337,6 +377,7 @@ impl<'a> Replay<'a> {
             live: [AtomicUsize::new(0), AtomicUsize::new(0)],
             outstanding: AtomicUsize::new(trace.len()),
             threads: OnceLock::new(),
+            idle: Mutex::new(Vec::with_capacity(self.c.workers)),
             epoch: OnceLock::new(),
         };
         let mut workers: Vec<_> = owners
@@ -356,34 +397,54 @@ impl<'a> Replay<'a> {
         if self.rounds == 0 {
             state.simulate(&mut workers, &mut data.rejected);
         } else {
-            state.native(&mut workers, &mut data, horizon, self.rounds);
+            state.native(&mut workers, &mut data, horizon, self.rounds)?;
         }
         assert_eq!(state.outstanding.load(Relaxed), 0);
-        for worker in workers {
+        for mut worker in workers {
+            if let Some(clock) = state.epoch.get() {
+                for s in &mut worker.samples {
+                    s.task.ready = clock.ns(s.task.ready);
+                    s.start = clock.ns(s.start);
+                    s.end = clock.ns(s.end);
+                }
+            }
             data.samples.extend(worker.samples);
             data.parks += worker.parks;
         }
-        data
+        Ok(data)
     }
 
-    pub fn solo(&self, trace: &[Arrival]) -> HashMap<Job, u64> {
+    pub fn solo(&self, trace: &[Arrival]) -> Result<HashMap<Job, u64>, String> {
         let mut result = HashMap::new();
         for a in trace {
-            result.entry(a.job).or_insert_with(|| {
+            if let std::collections::hash_map::Entry::Vacant(entry) = result.entry(a.job) {
                 let mut times = [0; 3];
                 for t in &mut times {
-                    let data = self.execute(&[Arrival { at: 0, job: a.job }], Policy::Fifo, 0);
+                    let data = self.execute(&[Arrival { at: 0, job: a.job }], Policy::Fifo, 0)?;
                     *t = data.samples.iter().map(|s| s.end).max().unwrap();
                 }
                 times.sort();
-                times[1]
-            });
+                if times[1] == 0 {
+                    return Err(
+                        "solo replay below clock resolution, increase the work per job".into(),
+                    );
+                }
+                entry.insert(times[1]);
+            }
         }
-        result
+        Ok(result)
     }
 }
 
 pub fn check() {
+    // A partially started pool must join even if no start signal is sent.
+    thread::scope(|scope| {
+        let (ready, arrivals) = mpsc::channel();
+        let worker = scope.spawn(move || await_start(ready));
+        let pending = arrivals.recv().unwrap();
+        drop(pending);
+        assert!(worker.join().unwrap().is_none());
+    });
     use super::workload::trace;
     let c = Config {
         workers: 1,
@@ -392,8 +453,21 @@ pub fn check() {
         ..Config::default()
     };
     let input = trace(&c, "mixed").unwrap();
+    let single = Config {
+        parts: 1,
+        bulk_us: 1,
+        ..Config::default()
+    };
+    let fork = trace(&single, "steal").unwrap();
+    let samples = Replay::new(&single, false)
+        .execute(&fork, Policy::Local, 0)
+        .unwrap()
+        .samples;
+    assert_eq!(samples.len(), 2);
+    assert!(matches!(samples[0].task.step, Step::Fork));
+    assert!(matches!(samples[1].task.step, Step::Part(US)));
     let replay = Replay::new(&c, false);
-    let run = || replay.execute(&input, Policy::Weighted, 0);
+    let run = || replay.execute(&input, Policy::Weighted, 0).unwrap();
     let a = run();
     let b = run();
     assert_eq!(a.samples.len(), b.samples.len());
@@ -403,7 +477,9 @@ pub fn check() {
     let job = input[0].job;
     let same = [Arrival { at: 0, job }; 4];
     let c = Config { limit: 2, ..c };
-    let data = Replay::new(&c, false).execute(&same, Policy::Fifo, 0);
+    let data = Replay::new(&c, false)
+        .execute(&same, Policy::Fifo, 0)
+        .unwrap();
     assert_eq!(data.rejected, [2, 3]);
     assert_eq!(data.samples[1].end, 2 * job.work);
 
@@ -422,7 +498,7 @@ pub fn check() {
         (Policy::Turns, [1, 3]),
         (Policy::ShortFirst, [32, 33]),
     ] {
-        let data = replay.execute(&arrivals, policy, 0);
+        let data = replay.execute(&arrivals, policy, 0).unwrap();
         let actual: Vec<_> = data
             .samples
             .iter()
@@ -437,7 +513,7 @@ pub fn check() {
     // finishes. FIFO returns to the injector at the next poll boundary.
     let arrivals = [Arrival { at: 0, job: bulk }, Arrival { at: US, job }];
     for (policy, expected) in [(Policy::Fifo, bulk.slice), (Policy::Local, bulk.work)] {
-        let data = replay.execute(&arrivals, policy, 0);
+        let data = replay.execute(&arrivals, policy, 0).unwrap();
         assert_eq!(
             data.samples.iter().find(|s| s.task.id == 1).unwrap().start,
             expected

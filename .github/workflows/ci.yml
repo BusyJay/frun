@@ -71,3 +71,8 @@ jobs:
         run: rustup toolchain install stable --profile minimal --no-self-update
       - run: cargo +stable test --workspace
       - run: cargo +stable test --workspace --release
+      - name: Check native scheduler timing
+        run: |
+          cargo +stable bench -p frun-runtime --bench scheduling -- --clock-check
+          cargo +stable bench -p frun-runtime --bench scheduling -- --engine native --case selfwake --workers 1 --slice-us 1 --rounds 1 --duration-ms 20 --policy local
+          cargo +stable bench -p frun-runtime --bench scheduling -- --engine native --case spawn --workers 2 --short-us 1 --rounds 1 --limit 1 --duration-ms 20 --policy fifo

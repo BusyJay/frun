@@ -12,7 +12,7 @@ pub const HEADER: &str = concat!(
     "wait_p50_us,wait_p99_us,wait_p999_us,wait_max_us,",
     "response_p50_us,response_p99_us,response_p999_us,response_max_us,",
     "slowdown_p50,slowdown_p99,peak_active,peak_class_lag_us,",
-    "elapsed_us,drain_us,surge_clear_us,parks,cpu_us,peak_ready,rounds_per_us"
+    "elapsed_us,drain_us,surge_clear_us,parks,cpu_us,peak_ready,rounds_per_us,clock,zero_polls"
 );
 
 #[derive(Default)]
@@ -34,6 +34,16 @@ struct Class {
     service: u64,
     peak: i64,
     peak_ready: i64,
+    zero_polls: usize,
+}
+
+impl Class {
+    fn record_poll(&mut self, ready: u64, start: u64, end: u64) {
+        assert!(ready <= start && start <= end);
+        self.zero_polls += usize::from(end == start);
+        self.waits.push(start - ready);
+        self.service += end - start;
+    }
 }
 
 // Pairs count admitted queries, occupied workers and waiting steps.
@@ -102,14 +112,12 @@ pub fn report(
         let id = s.task.id;
         let job = trace[id].job;
         let q = &mut queries[id];
-        assert!(trace[id].at <= s.task.ready && s.task.ready <= s.start && s.start < s.end);
+        assert!(trace[id].at <= s.task.ready);
         q.polls += 1;
         q.work += job.cost(s.task.step);
         q.ready = Some(q.ready.map_or(s.task.ready, |r| r.min(s.task.ready)));
         q.done = q.done.max(s.end);
-        let stats = &mut classes[job.class];
-        stats.waits.push(s.start - s.task.ready);
-        stats.service += s.end - s.start;
+        classes[job.class].record_poll(s.task.ready, s.start, s.end);
         events.push((s.start, 2 + job.class, 1));
         events.push((s.end, 2 + job.class, -1));
         if s.task.ready < s.start {
@@ -158,6 +166,7 @@ pub fn report(
         let name = if i == BULK { "bulk" } else { "short" };
         let completed = stats.responses.len();
         assert_eq!(stats.offered, stats.rejected + completed);
+        assert!(c.limit == 0 || stats.peak <= c.limit as i64);
         stats.waits.sort_unstable();
         stats.responses.sort_unstable();
         let rate = completed as f64 / sec;
@@ -167,7 +176,7 @@ pub fn report(
             concat!(
                 "{},{},{},{},{},{},{},{},{:.3},{:.3},{:.3},{},{},{},{},{},{},",
                 "{:.3},{:.3},{:.3},{},{:.3},{:.3},{},{},{:.4},{:.4},{},{:.3},",
-                "{:.3},{:.3},{},{},{},{},{}"
+                "{:.3},{:.3},{},{},{},{},{},{},{}"
             ),
             label,
             c.workers,
@@ -204,12 +213,24 @@ pub fn report(
             data.parks,
             cpu,
             stats.peak_ready,
-            data.rounds
+            data.rounds,
+            if data.rounds == 0 {
+                "virtual"
+            } else {
+                super::clock::Clock::NAME
+            },
+            stats.zero_polls
         );
     }
 }
 
 pub fn check() {
+    // An immediate self-wake can start again on the same counter tick.
+    let mut stats = Class::default();
+    stats.record_poll(10, 12, 12);
+    stats.record_poll(12, 12, 17);
+    assert_eq!(stats.waits, [2, 0]);
+    assert_eq!((stats.zero_polls, stats.service), (1, 5));
     assert_eq!(
         distribution(&[1000, 2000, 3000, 4000]),
         "2.000,4.000,4.000,4.000"

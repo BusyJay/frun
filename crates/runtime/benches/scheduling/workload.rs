@@ -28,6 +28,7 @@ pub struct Job {
     pub work: u64,
     pub slice: u64,
     pub parts: usize,
+    pub fork: bool,
     pub join: bool,
     pub sleep: bool,
     pub pingpong: bool,
@@ -55,7 +56,7 @@ pub struct Task {
 
 impl Job {
     pub fn first(self) -> Step {
-        if self.parts > 1 {
+        if self.fork {
             Step::Fork
         } else {
             Step::Part(self.work)
@@ -71,12 +72,12 @@ impl Job {
 
     pub fn polls(self) -> u64 {
         self.parts as u64 * self.work.div_ceil(self.slice)
-            + u64::from(self.parts > 1)
+            + u64::from(self.fork)
             + u64::from(self.join)
     }
 
     pub fn total(self) -> u64 {
-        self.parts as u64 * self.work + US * (u64::from(self.parts > 1) + u64::from(self.join))
+        self.parts as u64 * self.work + US * (u64::from(self.fork) + u64::from(self.join))
     }
 }
 
@@ -88,6 +89,7 @@ pub fn trace(c: &Config, case: &str) -> Result<Vec<Arrival>, String> {
         work: c.short_us * US,
         slice: c.short_us * US,
         parts: 1,
+        fork: false,
         join: false,
         sleep: false,
         pingpong: false,
@@ -113,6 +115,7 @@ pub fn trace(c: &Config, case: &str) -> Result<Vec<Arrival>, String> {
             if case != "fragmented" {
                 mix = 100;
             }
+            bulk.fork = true;
             bulk.parts = c.parts;
             bulk.join = matches!(case, "fanin" | "fragmented");
             bulk.work = bulk.work.div_ceil(c.parts as u64);
