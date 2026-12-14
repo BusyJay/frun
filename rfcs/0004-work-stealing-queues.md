@@ -377,7 +377,7 @@ publication holes, boundaries, long runs, reuse, ticket exhaustion and
 destructor unwind. [Worker tests](../crates/runtime/src/scheduler/worker/tests.rs)
 check strict priority, both suffix orders and exact delivery under theft.
 
-Run the [workspace checks](../README.md#development), including the
+Run the [workspace checks](../CONTRIBUTING.md#workspace-checks), including the
 narrow cursor configuration and Miri. The [local](../crates/runtime/src/scheduler/queue/local/model.rs)
 and [global](../crates/runtime/src/scheduler/queue/global/model.rs) Loom models cover
 small interleavings. Loom 0.7 models the SC cursor pairs with additional
@@ -385,7 +385,7 @@ SC fences. It uses smaller groups and fewer visitor shards, and leaves
 permit registration outside the model. Native stress tests exercise the
 actual atomic operations.
 
-Use the [queue benchmarks](../README.md#comparing-queue-changes) to
+Use the [queue benchmarks](../CONTRIBUTING.md#comparing-queue-changes) to
 compare owner operations, global claims, worker refills and peer steals
 on the same hardware. They measure queue throughput with word-sized
 tasks. End-to-end wake latency also depends on scheduling and execution.
