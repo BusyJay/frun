@@ -5,6 +5,10 @@ Run from the workspace root with stable Rust. Cargo supplies the
 binary directly. The optional comparison script needs Python 3.9+ and
 only the standard library.
 
+With `cargo bench -- --test`, the scheduler runs each workload once per
+engine and policy on two workers with a 12 ms arrival window. It checks
+the replay and reports completion without CSV or performance thresholds.
+
 ```sh
 cargo +stable bench -p frun-runtime --bench scheduling -- --clock-check
 cargo +stable bench -p frun-runtime --bench scheduling -- --case overload --repeat 5 > overload.csv

@@ -65,3 +65,5 @@ jobs:
         run: rustup toolchain install stable --profile minimal --no-self-update
       - run: cargo +stable test --workspace
       - run: cargo +stable test --workspace --release
+      - name: Smoke-test workspace benchmarks
+        run: cargo +stable bench --workspace -- --test

@@ -144,6 +144,7 @@ struct Config {
     case: String,
     policy: String,
     engine: String,
+    smoke: bool,
 }
 
 impl Default for Config {
@@ -166,6 +167,7 @@ impl Default for Config {
             case: "mixed".into(),
             policy: "all".into(),
             engine: "both".into(),
+            smoke: false,
         }
     }
 }
@@ -177,6 +179,10 @@ fn parse() -> Result<Config, String> {
     let mut args = env::args().skip(1).filter(|arg| arg != "--bench");
     while let Some(flag) = args.next() {
         match flag.as_str() {
+            "--test" => {
+                c.smoke = true;
+                continue;
+            }
             "--clock-check" => {
                 probe = true;
                 continue;
@@ -225,10 +231,21 @@ fn parse() -> Result<Config, String> {
             }
         }
     }
+    if c.smoke {
+        // Exercise each workload once with enough arrivals for both classes.
+        c = Config {
+            smoke: true,
+            workers: 2,
+            duration_ms: 12,
+            rounds: 64,
+            case: "all".into(),
+            ..Config::default()
+        };
+    }
     if probe || c.engine != "sim" {
         c.clock = clock::Source::select(&clock_mode)?;
     }
-    if probe {
+    if probe && !c.smoke {
         clock::probe(c.clock);
         std::process::exit(0);
     }
@@ -236,8 +253,10 @@ fn parse() -> Result<Config, String> {
 }
 
 fn run(c: Config) -> Result<(), String> {
-    eprintln!("{}-{} {c:?}", env::consts::OS, env::consts::ARCH);
-    println!("{}", metrics::HEADER);
+    if !c.smoke {
+        eprintln!("{}-{} {c:?}", env::consts::OS, env::consts::ARCH);
+        println!("{}", metrics::HEADER);
+    }
     let mut policies: Vec<_> = Policy::ALL
         .into_iter()
         .filter(|p| c.policy == "all" || c.policy == p.name())
@@ -266,20 +285,23 @@ fn run(c: Config) -> Result<(), String> {
                 }
                 policies.rotate_left(1);
             }
+            if c.smoke {
+                println!(
+                    "scheduling/{case}/{engine}: {} policies passed",
+                    policies.len()
+                );
+            }
         }
     }
     Ok(())
 }
 
 fn main() -> ExitCode {
-    // Cargo appends --bench even for package-wide filters and list or
-    // test requests. Only a leading positional argument is a filter.
+    // Cargo appends --bench even for package-wide filters and list
+    // requests. Only a leading positional argument is a filter.
     let mut bench = false;
     for (index, arg) in env::args_os().skip(1).enumerate() {
-        if arg == "--test"
-            || arg == "--list"
-            || (index == 0 && !arg.to_string_lossy().starts_with('-'))
-        {
+        if arg == "--list" || (index == 0 && !arg.to_string_lossy().starts_with('-')) {
             return ExitCode::SUCCESS;
         }
         bench |= arg == "--bench";

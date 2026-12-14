@@ -74,9 +74,10 @@ RFC leaves the runtime scheduling decision open.
   size and reject invalid settings. Terminate idle workers after all
   requests resolve. No new runtime synchronization primitives or unsafe
   queue operations are required.
-- Run the harness and clock probes manually on a fixed host. Record
-  hardware, toolchain, revision, complete arguments and repeated
-  release measurements.
+- CI runs each benchmark with `--test` to verify that it builds and
+  executes. Run clock probes and performance comparisons manually on
+  a fixed host. Record hardware, toolchain, revision, complete arguments
+  and repeated release measurements.
 
 ## Drawbacks
 

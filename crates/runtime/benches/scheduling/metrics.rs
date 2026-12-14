@@ -167,6 +167,9 @@ pub fn report(
         let completed = stats.responses.len();
         assert_eq!(stats.offered, stats.rejected + completed);
         assert!(c.limit == 0 || stats.peak <= c.limit as i64);
+        if c.smoke {
+            continue;
+        }
         stats.waits.sort_unstable();
         stats.responses.sort_unstable();
         let rate = completed as f64 / sec;
