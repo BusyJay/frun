@@ -36,6 +36,7 @@ pub(super) type Ready = Entry<Runnable>;
 // fields with virtual time when moving between workers.
 #[derive(Default, Clone, Copy)]
 pub(super) struct Account {
+    pub lifetime: u64,
     // Starts at zero on entry into Long. Never used for Short classification.
     pub long_service: u64,
 }

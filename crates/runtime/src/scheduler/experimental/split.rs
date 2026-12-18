@@ -5,8 +5,8 @@ mod fair;
 mod feedback;
 use super::super::worker::search_peers;
 use super::*;
-#[cfg(test)]
-use fair::ShortAdmission;
+pub use fair::{FairShortConfig, ShortAdmission};
+use feedback::Feedback;
 pub use feedback::ThreeClassTuning;
 use std::cell::RefCell;
 
@@ -438,6 +438,387 @@ fn classify(time: &mut rank::Service, allowance: i128, request: u64) -> bool {
         time.d = slice;
         false
     }
+}
+
+pub(super) fn run(
+    worker: Worker<'_>,
+    local: LocalQueue<Packet>,
+    long: Option<LocalQueue<Packet>>,
+    options: Option<(usize, ShortAdmission)>,
+) {
+    OWNER.with(|slot| {
+        *slot.borrow_mut() = Some(Local {
+            pool: Arc::as_ptr(worker.pool).addr(),
+            queue: local,
+            foreground: false,
+        });
+        match options {
+            Some((capacity, admission)) => drive::<true>(worker, slot, capacity, admission, long),
+            None => drive::<false>(worker, slot, 0, ShortAdmission::default(), None),
+        }
+        let local = slot.take();
+        drop(local);
+    });
+}
+
+fn drive<const FAIR: bool>(
+    mut worker: Worker<'_>,
+    owner: &RefCell<Option<Local>>,
+    capacity: usize,
+    admission: ShortAdmission,
+    long: Option<LocalQueue<Packet>>,
+) {
+    let pool = worker.pool;
+    let shared = pool.short.as_ref().unwrap();
+    let mut fifo = Fifo {
+        shared,
+        owner,
+        id: worker.id,
+        seed: worker.id.wrapping_add(13).max(1),
+        turns: 0,
+        revealed: false,
+    };
+    let mut balance = Balance::default();
+    let mut feedback = Feedback::default();
+    let mut first = task::FirstPoll::default();
+    let mut clock = clock::Clock::new();
+    let mut meter = tuning::Meter::new(&shared.tuner);
+    let mut fair = fair::Fair::new(capacity, meter.settings.request, admission);
+    let mut evict_max = false;
+    let mut adaptive = false;
+    let mut long_cost = exchange::LongCost::default();
+    if let Some(queue) = long {
+        let config = shared.three.as_ref().unwrap().exchange.unwrap();
+        evict_max = matches!(
+            config.policy,
+            ExchangePolicy::MaxVruntime | ExchangePolicy::ServedMaxVruntime
+        );
+        let mut exchange = Box::new(exchange::Exchange::new(
+            config.config,
+            config.policy != ExchangePolicy::Depth,
+            queue,
+            worker.id,
+            meter.settings.request,
+        ));
+        adaptive = config.policy == ExchangePolicy::Adaptive;
+        if adaptive {
+            exchange.tune_short(10_000_000);
+        } else if let ExchangePolicy::ShortWait(target) = config.policy {
+            exchange.tune_short(target);
+        }
+        if let Some(limit) = config.lag_limit {
+            for rank in [worker.private.as_mut().unwrap(), &mut exchange.long] {
+                rank.enable_clock(limit);
+                if config.policy == ExchangePolicy::ServedMaxVruntime {
+                    rank.protect_imports();
+                }
+            }
+        }
+        exchange.tune_round();
+        fair.exchange = Some(exchange);
+    }
+    worker
+        .private
+        .as_mut()
+        .unwrap()
+        .scale(meter.settings.request);
+    while !pool.stopped() {
+        let old_request = meter.settings.request;
+        meter.tick(pool, false);
+        if old_request != meter.settings.request {
+            worker
+                .private
+                .as_mut()
+                .unwrap()
+                .scale(meter.settings.request);
+        }
+        let mut result = balance.pick::<FAIR>(&mut fifo, &mut worker, &mut fair, false);
+        if matches!(result, Steal::Empty) {
+            pool.parking.register(worker.id);
+            if pool.stopped() {
+                pool.parking.withdraw(worker.id);
+                break;
+            }
+            result = balance.pick::<FAIR>(&mut fifo, &mut worker, &mut fair, true);
+            if matches!(result, Steal::Empty) {
+                meter.tick(pool, true);
+                pool.parking.sleep(worker.id);
+                feedback = Feedback::default();
+                long_cost = exchange::LongCost::default();
+                if let Some(exchange) = &mut fair.exchange {
+                    exchange.reset();
+                }
+                worker
+                    .private
+                    .as_mut()
+                    .unwrap()
+                    .scale(meter.settings.request);
+            }
+            pool.parking.withdraw(worker.id);
+        }
+        let (mut item, short) = match result {
+            Steal::Success(pair) => pair,
+            Steal::Empty => continue,
+            Steal::Retry => {
+                thread::yield_now();
+                continue;
+            }
+        };
+        if !short {
+            worker.step = worker.step.wrapping_add(1);
+        }
+        if FAIR {
+            if worker.private.as_ref().unwrap().len() != 0 {
+                fair.offer(&mut worker);
+            }
+            if pool.peers.len() > 1
+                && let Some(exchange) = &mut fair.exchange
+                && exchange.long.len() != 0
+            {
+                worker.revealed |= exchange.offer();
+            }
+        }
+        // Refill and steal can expose a new suffix. Requeues retain
+        // their own unconditional release signal after publication.
+        let revealed = std::mem::take(&mut fifo.revealed) | std::mem::take(&mut worker.revealed);
+        if pool.peers.len() > 1 && (revealed || pool.parking.has_idle()) {
+            let short_slots = {
+                let slot = owner.borrow();
+                let queue = &slot.as_ref().unwrap().queue;
+                queue.capacity() - queue.spare_capacity()
+            };
+            pool.parking.signal_many(
+                short_slots
+                    + worker.public.public_slots()
+                    + fair.exchange.as_ref().map_or(0, |x| x.offers()),
+            );
+        }
+        // Self-wakes share the initial turn. Charge all its polls to
+        // Fresh, then route any continuation to Short or Long.
+        let fresh = FAIR && short && shared.three.is_some() && fair.intake();
+        let mut stay_short = false;
+        let rank = worker.private.as_mut().unwrap();
+        let settings = meter.settings;
+        let mut turn = shared.turn;
+        let batch_long = adaptive && !short;
+        let mut polls = 0;
+        let mut service = 0;
+        let outcome = loop {
+            // Apply the sampled cap only to time-based Short turns.
+            if polls == 0
+                && short
+                && !fresh
+                && turn.ns != i128::MAX
+                && let Some(limit) = feedback.short_limit
+                && shared
+                    .three
+                    .as_ref()
+                    .is_some_and(|t| t.tuning.adaptive_turn)
+            {
+                turn.ns = turn.ns.min(limit);
+            }
+            let before = item.time.v;
+            let outcome = Task::run(
+                &mut item,
+                pool,
+                &mut first,
+                &mut clock,
+                |time, account, result| {
+                    let delta = time.v - before;
+                    service += delta;
+                    let elapsed = delta.min(i128::from(u64::MAX)) as u64;
+                    if FAIR
+                        && !fresh
+                        && let Some(exchange) = &mut fair.exchange
+                    {
+                        exchange.observe(short, elapsed);
+                    }
+                    let previous = account.lifetime;
+                    account.lifetime = previous.saturating_add(elapsed);
+                    // A terminal Fresh poll has no rank or future placement.
+                    let reference = if fresh && result != Some(Poll::Pending) {
+                        0
+                    } else if short {
+                        let allowance = shared.allowance(account.lifetime, elapsed);
+                        if FAIR {
+                            // Service keys are relative to a worker. Lifetime
+                            // stays absolute through steals and real sleeps.
+                            if time.slice == 0 && time.d == time.v {
+                                time.d += i128::from(settings.request);
+                            }
+                            let reference = if fair.ranked() {
+                                rank.finish_poll(*time, delta, fair.waiting(0))
+                            } else {
+                                // Outside the rank service is relative to the
+                                // task itself. Preserve its outstanding request.
+                                time.v
+                            };
+                            stay_short = account.lifetime < allowance;
+                            if stay_short {
+                                reference
+                            } else {
+                                time.v = 0;
+                                time.d = 0;
+                                0
+                            }
+                        } else {
+                            stay_short = classify(time, i128::from(allowance), settings.request);
+                            0
+                        }
+                    } else if FAIR {
+                        if let Some(exchange) = &mut fair.exchange {
+                            if time.slice == 0 && time.d == time.v {
+                                time.d += i128::from(settings.request);
+                            }
+                            exchange.long.finish_poll(*time, delta, exchange.offers())
+                        } else {
+                            account.long_service = account.long_service.saturating_add(elapsed);
+                            0
+                        }
+                    } else {
+                        // A zero default renews at v in Service::charge. Explicit
+                        // requests always renew at their original distance.
+                        if time.slice == 0 && time.d == time.v {
+                            time.d += i128::from(settings.request);
+                        }
+                        account.long_service = account.long_service.saturating_add(elapsed);
+                        rank.finish(*time)
+                    };
+                    meter.record(
+                        previous,
+                        account.lifetime,
+                        elapsed,
+                        short,
+                        result == Some(Poll::Ready(())),
+                        short && !stay_short && result == Some(Poll::Pending),
+                    );
+                    (stay_short, reference)
+                },
+            );
+            polls += 1;
+            if (!stay_short && !batch_long)
+                || turn.exhausted(polls, service)
+                || !matches!(outcome, Outcome::Requeue)
+                || (!FAIR && polls == 1 && shared.backlogged(before))
+                || pool.stopped()
+            {
+                break outcome;
+            }
+            if FAIR && polls == 1 && turn.ns != i128::MAX {
+                if batch_long {
+                    turn.ns = fair.exchange.as_ref().unwrap().long_budget();
+                    turn.polls = long_cost.limit(turn.ns, service);
+                } else if let Some(three) = &shared.three {
+                    if three.tuning.adaptive_turn {
+                        turn.ns = Feedback::limit(
+                            &fifo,
+                            three,
+                            fair.waiting(rank.len()),
+                            fresh,
+                            turn.ns,
+                            adaptive,
+                        );
+                    }
+                } else if admission.adaptive_turn {
+                    turn.ns = fair.limit(&fifo, rank.len(), turn.ns);
+                }
+                if turn.exhausted(polls, service) {
+                    break outcome;
+                }
+            }
+        };
+        if batch_long && service > 0 {
+            long_cost.record(service, polls);
+        }
+        if FAIR && let Some(three) = &shared.three {
+            let shares = feedback.shares;
+            balance.charge_weighted(short, service, shares.long_cost);
+            if short {
+                let cost = if fresh {
+                    shares.fresh_cost
+                } else {
+                    shares.short_cost
+                };
+                fair.charge_intake(fresh, cost * service);
+            }
+            if three.tuning.adaptive_shares && feedback.record(fresh, service) {
+                feedback.sample(
+                    &fifo,
+                    three,
+                    fair.waiting(rank.len()),
+                    pool.global[0].backlog(),
+                );
+            }
+        } else {
+            balance.charge(short, service);
+            if FAIR && short && admission.reserve {
+                fair.charge(service);
+            }
+        }
+        let due = FAIR
+            && fair
+                .exchange
+                .as_mut()
+                .is_some_and(|x| x.finish_turn(pool, fresh, short, service));
+        if !matches!(outcome, Outcome::Requeue) || pool.stopped() {
+            continue;
+        }
+        if stay_short && FAIR && fair.ranked() {
+            if due
+                && fair.waiting(rank.len()) + 1 >= capacity
+                && let Some(next) = shared.three.as_ref().unwrap().pop()
+            {
+                if evict_max {
+                    fair.reclaim(&mut worker);
+                    let rank = worker.private.as_mut().unwrap();
+                    if let Some(outgoing) = rank.replace_max(item, next, capacity) {
+                        shared.rotate(pool, outgoing.into());
+                    }
+                } else {
+                    item.time.shift(-rank.reference());
+                    rank.admit(next);
+                    shared.rotate(pool, item.into());
+                }
+            } else {
+                rank.insert(item);
+            }
+        } else if stay_short && FAIR {
+            item.time.shift(-item.time.v);
+            shared.rotate(pool, item.into());
+        } else if stay_short {
+            shared.rotate(pool, item.into());
+        } else if short {
+            pool.publish(item);
+        } else if FAIR {
+            if let Some(exchange) = &mut fair.exchange {
+                exchange.retain(pool, item, due, evict_max);
+            } else {
+                fair.retain(pool, item, settings.residency);
+            }
+        } else {
+            let Runnable::Resume(_, account) = &mut item.value else {
+                unreachable!()
+            };
+            if account.long_service >= settings.residency {
+                let replacement = worker
+                    .staged
+                    .as_mut()
+                    .and_then(VecDeque::pop_front)
+                    .or_else(|| pool.excess())
+                    .or_else(|| pool.global[0].pop());
+                if let Some(next) = replacement {
+                    account.long_service -= settings.residency;
+                    item.time.shift(-rank.reference());
+                    pool.publish(item);
+                    rank.admit(rank.unpack(next));
+                    continue;
+                }
+                account.long_service = 0;
+            }
+            rank.insert(item);
+        }
+    }
+    meter.tick(pool, true);
 }
 
 #[cfg(test)]
