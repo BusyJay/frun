@@ -1,0 +1,284 @@
+//! Worker-local feedback for the three-class executor.
+use super::*;
+
+/// Independent feedback controls for `Executor::three_class_with_tuning`.
+#[derive(Clone, Copy, Debug)]
+pub struct ThreeClassTuning {
+    /// Use service milestones to guard the automatic lifetime estimate.
+    pub guard_allowance: bool,
+    /// Shorten time-based turns at the first yield under queue pressure.
+    pub adaptive_turn: bool,
+    /// Adjust service ratios from measured demand on this worker.
+    pub adaptive_shares: bool,
+}
+
+impl ThreeClassTuning {
+    /// Reproduce the original three-class policy, including its learner.
+    pub const OFF: Self = Self {
+        guard_allowance: false,
+        adaptive_turn: false,
+        adaptive_shares: false,
+    };
+
+    /// Enable all three mechanisms together.
+    pub const ALL: Self = Self {
+        guard_allowance: true,
+        adaptive_turn: true,
+        adaptive_shares: true,
+    };
+}
+
+impl Default for ThreeClassTuning {
+    fn default() -> Self {
+        Self {
+            guard_allowance: true,
+            ..Self::OFF
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct Demand {
+    fresh: usize,
+    short: usize,
+}
+
+impl Demand {
+    fn sample(fifo: &Fifo<'_>, three: &Continuations, ranked: usize) -> Self {
+        let workers = fifo.shared.peers.len();
+        let slot = fifo.owner.borrow();
+        let local = &slot.as_ref().unwrap().queue;
+        let fresh = local.capacity() - local.spare_capacity();
+        Self {
+            fresh: fresh.saturating_add(fifo.shared.queue.backlog().div_ceil(workers)),
+            short: ranked.saturating_add(three.queue.backlog().div_ceil(workers)),
+        }
+    }
+
+    // Sample the number of unstarted peers at the first yield. A quiet
+    // turn may finish small jobs. During bursts share 180 us across them.
+    fn fresh_limit(self, limit: i128) -> i128 {
+        if self.fresh <= 1 {
+            limit.max(1_250_000)
+        } else {
+            limit.min((180_000 / self.fresh as i128).max(1_000))
+        }
+    }
+
+    fn limit(self, fresh: bool, cap: i128) -> i128 {
+        // Don't accelerate transfers into an already saturated Short queue.
+        if fresh && self.short >= BATCH {
+            return cap;
+        }
+        let waiting = if fresh { self.fresh } else { self.short };
+        let period = cap / (1 + waiting / BATCH) as i128;
+        // Amortize dispatch during a drain. A new arrival removes this
+        // floor at the next decision, and the configured cap still wins.
+        if !fresh && self.fresh == 0 {
+            period.max(cap.min(80_000))
+        } else {
+            period
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Shares {
+    // Multipliers for service debt. The class with the smaller charge
+    // receives proportionally more time.
+    pub fresh_cost: i128,
+    pub short_cost: i128,
+    pub long_cost: i128,
+}
+
+impl Default for Shares {
+    fn default() -> Self {
+        Self {
+            fresh_cost: 1,
+            short_cost: 1,
+            long_cost: 4,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Feedback {
+    pub shares: Shares,
+    total: i128,
+    fresh_service: i128,
+    starts: usize,
+    previous: usize,
+    pub(super) short_limit: Option<i128>,
+}
+
+impl Feedback {
+    pub fn limit(
+        fifo: &Fifo<'_>,
+        three: &Continuations,
+        ranked: usize,
+        fresh: bool,
+        cap: i128,
+        adaptive: bool,
+    ) -> i128 {
+        let demand = Demand::sample(fifo, three, ranked);
+        let limit = demand.limit(fresh, cap).max(1);
+        if fresh && adaptive {
+            demand.fresh_limit(limit)
+        } else {
+            limit
+        }
+    }
+
+    pub fn record(&mut self, fresh: bool, service: i128) -> bool {
+        self.total += service;
+        if fresh {
+            self.starts += 1;
+            self.fresh_service += service;
+        }
+        self.total >= 2_000_000
+    }
+
+    pub fn sample(&mut self, fifo: &Fifo<'_>, three: &Continuations, ranked: usize, long: usize) {
+        self.update(Demand::sample(fifo, three, ranked), long);
+    }
+
+    fn update(&mut self, demand: Demand, long: usize) {
+        // Starts plus growth in the pending population approximate new
+        // arrivals per worker. Use observed Fresh cost to distinguish
+        // sustained demand from draining a burst of tiny submissions.
+        let arrivals = self
+            .starts
+            .saturating_add(demand.fresh)
+            .saturating_sub(self.previous);
+        // A nonempty queue already qualifies. With fresh == 0 the
+        // arrival estimate is at most the starts in this sample.
+        let busy = demand.fresh == 0
+            && self.starts > 0
+            && self.fresh_service * arrivals as i128 * 5 >= self.total * self.starts as i128 * 2;
+        let (fresh_cost, short_cost) = if demand.fresh > 0 || busy {
+            (1, 2)
+        } else if demand.short > 0 {
+            (2, 1)
+        } else {
+            (1, 1)
+        };
+        let long_cost = if demand.short >= BATCH || demand.fresh >= BATCH {
+            9
+        } else if long > 0 && demand.short == 0 && demand.fresh == 0 {
+            2
+        } else {
+            4
+        };
+        self.shares = Shares {
+            fresh_cost,
+            short_cost,
+            long_cost,
+        };
+        // A worker can spend substantial service on arrivals yet see
+        // an empty Fresh queue at almost every Short dispatch. Under
+        // competition spread 1 ms across waiting continuations, keeping
+        // a positive floor for cheap polls. Recompute at every sample.
+        self.short_limit =
+            (demand.short >= BATCH && self.fresh_service * 8 >= self.total && self.total > 0)
+                .then(|| (1_000_000 / demand.short as i128).max(12_000));
+        self.previous = demand.fresh;
+        self.total = 0;
+        self.fresh_service = 0;
+        self.starts = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fresh_budget_scales_with_unstarted_work() {
+        for (fresh, expected) in [
+            (0, 1_250_000),
+            (1, 1_250_000),
+            (2, 90_000),
+            (180, 1_000),
+            (usize::MAX, 1_000),
+        ] {
+            let demand = Demand {
+                fresh,
+                short: BATCH,
+            };
+            assert_eq!(demand.fresh_limit(500_000), expected);
+        }
+        assert_eq!(Demand { fresh: 2, short: 0 }.fresh_limit(30_000), 30_000);
+    }
+
+    #[test]
+    fn turn_follows_own_queue_and_avoids_flooding_short() {
+        let mut d = Demand {
+            fresh: BATCH,
+            short: 0,
+        };
+        assert_eq!(d.limit(true, 500_000), 250_000);
+        assert_eq!(d.limit(false, 500_000), 500_000);
+        d.short = BATCH * 3;
+        assert_eq!(d.limit(false, 500_000), 125_000);
+        assert_eq!(d.limit(true, 500_000), 500_000);
+        d.short = usize::MAX;
+        assert!(d.limit(false, 500_000) <= 1);
+        d.fresh = 0;
+        assert_eq!(d.limit(false, 500_000), 80_000);
+        assert_eq!(d.limit(false, 25_000), 25_000);
+        d.fresh = 1;
+        assert!(d.limit(false, 500_000) <= 1);
+    }
+
+    #[test]
+    fn shares_follow_arrivals_and_recover() {
+        let mut feedback = Feedback::default();
+        assert!(!feedback.record(true, 800_000));
+        assert!(feedback.record(false, 1_200_000));
+        feedback.update(Demand::default(), 0);
+        assert_eq!(feedback.shares.short_cost, 2);
+        feedback.update(
+            Demand {
+                fresh: BATCH,
+                short: BATCH,
+            },
+            1,
+        );
+        assert_eq!(feedback.shares.long_cost, 9);
+        assert_eq!(feedback.shares.short_cost, 2);
+        // Draining prior submissions is not sustained arrival demand.
+        assert!(feedback.record(true, 2_000_000));
+        feedback.update(
+            Demand {
+                fresh: 0,
+                short: BATCH,
+            },
+            1,
+        );
+        assert_eq!(feedback.shares.fresh_cost, 2);
+        feedback.update(Demand::default(), 32);
+        assert_eq!(feedback.shares.long_cost, 2);
+        feedback.update(Demand::default(), 0);
+        assert_eq!(feedback.shares, Shares::default());
+    }
+
+    #[test]
+    fn short_turn_uses_recent_intake_and_recovers_on_the_next_sample() {
+        let mut feedback = Feedback::default();
+        for (fresh, short, expected) in [
+            (249_999, 32, None),
+            (250_000, BATCH - 1, None),
+            (250_000, 32, Some(31_250)),
+            (500_000, usize::MAX, Some(12_000)),
+            (0, 256, None),
+        ] {
+            if fresh > 0 {
+                assert!(!feedback.record(true, fresh));
+            }
+            assert!(feedback.record(false, 2_000_000 - fresh));
+            // Arrivals have already left the FIFO.
+            feedback.update(Demand { fresh: 0, short }, 0);
+            assert_eq!(feedback.short_limit, expected);
+        }
+    }
+}

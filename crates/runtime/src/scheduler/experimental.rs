@@ -15,9 +15,18 @@ mod controls;
 mod join;
 mod parking;
 mod rank;
+#[cfg_attr(
+    test,
+    allow(dead_code, reason = "Class scheduling follows in the worker loop")
+)]
+mod split;
 mod task;
+#[cfg_attr(
+    test,
+    allow(dead_code, reason = "Class scheduling follows in the worker loop")
+)]
 mod tuning;
-use tuning::Budget;
+pub use tuning::{Budget, ShortTurn, TuningSnapshot, TwoClassConfig};
 
 use super::{
     queue::{Full, GlobalQueue, LocalQueue, Steal, Stealer},
@@ -178,6 +187,12 @@ pub struct Executor {
 }
 
 impl Executor {
+    /// Latest aggregated estimates. Ordinary policies return None.
+    /// With fair Short, `long_request` reports the Short deadline increment.
+    pub fn tuning(&self) -> Option<TuningSnapshot> {
+        self.shared.short.as_ref().map(|s| s.tuner.snapshot())
+    }
+
     fn build(workers: usize, policy: Policy) -> io::Result<Self> {
         if workers == 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "zero workers"));
@@ -186,6 +201,7 @@ impl Executor {
             .map(|_| LocalQueue::new(CAP).expect("valid local capacity"))
             .unzip();
         let shared = Arc::new(Shared {
+            short: None,
             // Limit the cost of initializing a block on a live submission.
             global: (0..workers.min(INJECTORS))
                 .map(|_| GlobalQueue::with_block_size(256).expect("valid injector block size"))
@@ -258,6 +274,7 @@ impl Drop for Executor {
 }
 
 struct Shared {
+    short: Option<Box<split::Short>>,
     global: Box<[GlobalQueue<Packet>]>,
     used: AtomicUsize,
     peers: Vec<Stealer<Packet>>,
@@ -649,7 +666,19 @@ impl<'a> Worker<'a> {
                 Steal::Retry => Steal::Retry,
             };
         }
-        let incoming = self.incoming(len);
+        // The two-class owner replaces a resident after paid service.
+        // Leave room for an outstanding offer and reclaim it periodically.
+        let incoming = if self.pool.short.is_some()
+            && (len == CAP || (len == CAP - 1 && self.offered && self.public.public_slots() > 0))
+        {
+            if len < CAP && self.step % BATCH == BATCH / 2 {
+                self.public.pop_local().map(|p| (p, true))
+            } else {
+                None
+            }
+        } else {
+            self.incoming(len)
+        };
         let rank = self.private.as_mut().unwrap();
         if let Some((packet, offered)) = incoming {
             let mut item = rank.unpack(packet);

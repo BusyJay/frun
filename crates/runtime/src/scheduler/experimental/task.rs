@@ -308,20 +308,28 @@ pub(super) fn isolate(f: impl FnOnce()) {
 
 impl Wake for Task {
     fn wake(self: Arc<Self>) {
-        if let Some((pool, time, _short, account)) = self.activate() {
+        if let Some((pool, time, short, account)) = self.activate() {
             // Transfer the consumed waker's reference to the queue.
-            pool.publish(Entry {
-                value: Runnable::Resume(self, account),
-                time,
-            });
+            super::split::resume(
+                &pool,
+                short,
+                Entry {
+                    value: Runnable::Resume(self, account),
+                    time,
+                },
+            );
         }
     }
     fn wake_by_ref(self: &Arc<Self>) {
-        if let Some((pool, time, _short, account)) = self.activate() {
-            pool.publish(Entry {
-                value: Runnable::Resume(self.clone(), account),
-                time,
-            });
+        if let Some((pool, time, short, account)) = self.activate() {
+            super::split::resume(
+                &pool,
+                short,
+                Entry {
+                    value: Runnable::Resume(self.clone(), account),
+                    time,
+                },
+            );
         }
     }
 }

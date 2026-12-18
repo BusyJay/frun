@@ -106,6 +106,14 @@ impl<T> Default for GlobalQueue<T> {
 }
 
 impl<T> GlobalQueue<T> {
+    /// Advisory backlog for feedback and placement. Reservations can still be
+    /// unpublished. Never use this observation to decide to park.
+    #[cfg(all(feature = "experimental", not(frun_loom)))]
+    pub(in crate::scheduler) fn backlog(&self) -> usize {
+        let issued = self.cursors.issued.load(Relaxed).min(LIMIT);
+        issued.saturating_sub(self.cursors.claimed.load(Relaxed))
+    }
+
     /// Start with one block of 4,096 slots.
     ///
     /// # Panics
