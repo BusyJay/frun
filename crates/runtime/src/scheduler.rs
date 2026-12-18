@@ -12,3 +12,16 @@ mod worker;
     )
 )]
 mod experimental;
+
+// Model the joined allocation without starting the native executor.
+#[cfg(all(test, feature = "experimental", frun_loom))]
+#[path = "scheduler/experimental/join/pair.rs"]
+mod pair;
+
+#[cfg(all(test, feature = "experimental", frun_loom))]
+#[path = "scheduler/experimental/join/slot.rs"]
+mod join_slot;
+
+#[cfg(all(test, feature = "experimental", frun_loom))]
+#[path = "scheduler/experimental/task/notification.rs"]
+mod notification;

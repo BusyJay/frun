@@ -26,6 +26,10 @@ jobs:
         env:
           RUSTFLAGS: --cfg frun_loom
         run: cargo +stable test -p frun-runtime --release --lib
+      - name: Model task notifications and joined result ownership
+        env:
+          RUSTFLAGS: --cfg frun_loom
+        run: cargo +stable test -p frun-runtime --release --lib --features experimental -- scheduler::pair scheduler::join_slot scheduler::notification
       - name: Exercise the queues for targets without 64-bit atomics
         env:
           RUSTFLAGS: --cfg frun_queue_narrow
@@ -49,6 +53,10 @@ jobs:
         env:
           MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-strict-provenance -Zmiri-many-seeds=0..8
         run: cargo miri test --workspace --lib
+      - name: Check pinned joined futures and scoped wakers
+        env:
+          MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-strict-provenance -Zmiri-many-seeds=0..8
+        run: cargo miri test -p frun-runtime --lib --features experimental -- experimental::join experimental::task
 
   test:
     name: Test (${{ matrix.os }})
