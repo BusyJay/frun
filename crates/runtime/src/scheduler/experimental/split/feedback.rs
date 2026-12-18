@@ -281,4 +281,37 @@ mod tests {
             assert_eq!(feedback.short_limit, expected);
         }
     }
+
+    #[test]
+    fn service_balance_remains_bounded_across_ratio_changes() {
+        let mut outer = Balance::default();
+        let mut fair = fair::Fair::new(8, 8000, ShortAdmission::default());
+        for (fresh_cost, short_cost, long_cost, expected) in [
+            (1, 2, 9, [60, 30, 10]),
+            (2, 1, 9, [30, 60, 10]),
+            (1, 1, 4, [40, 40, 20]),
+            (1, 1, 2, [33, 33, 33]),
+        ] {
+            let mut totals = [0i128; 3];
+            for i in 0..10_000 {
+                let service = 1 + i * 31 % 101;
+                let short = outer.debt <= 0;
+                outer.charge_weighted(short, service, long_cost);
+                if short {
+                    let fresh = fair.prefers_intake();
+                    fair.charge_intake(
+                        fresh,
+                        service * if fresh { fresh_cost } else { short_cost },
+                    );
+                    totals[usize::from(!fresh)] += service;
+                } else {
+                    totals[2] += service;
+                }
+            }
+            let total = totals.iter().sum::<i128>();
+            for (got, want) in totals.into_iter().zip(expected) {
+                assert!((100 * got - want * total).abs() < total);
+            }
+        }
+    }
 }

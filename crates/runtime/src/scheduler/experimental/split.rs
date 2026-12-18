@@ -1,7 +1,12 @@
 //! Shared workers for the two-class and three-class experiments.
+mod exchange;
+pub use exchange::ExchangeConfig;
+mod fair;
 mod feedback;
 use super::super::worker::search_peers;
 use super::*;
+#[cfg(test)]
+use fair::ShortAdmission;
 pub use feedback::ThreeClassTuning;
 use std::cell::RefCell;
 
@@ -62,10 +67,29 @@ pub enum ShortOrder {
 
 // Keep Short wakes out of Fresh even if a ticket space is exhausted.
 pub(super) struct Continuations {
+    pub(super) exchange: Option<ExchangeSettings>,
+    pub(super) long_peers: Vec<Stealer<Packet>>,
     order: ShortOrder,
     tuning: ThreeClassTuning,
     queue: GlobalQueue<Packet>,
     overflow: Overflow,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExchangePolicy {
+    Adaptive,
+    Depth,
+    Poll,
+    ShortWait(u64),
+    MaxVruntime,
+    ServedMaxVruntime,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ExchangeSettings {
+    pub(super) config: ExchangeConfig,
+    pub(super) lag_limit: Option<Budget>,
+    pub(super) policy: ExchangePolicy,
 }
 
 impl Continuations {
@@ -73,6 +97,8 @@ impl Continuations {
         Self {
             order,
             tuning,
+            exchange: None,
+            long_peers: Vec::new(),
             queue: GlobalQueue::with_block_size(256).unwrap(),
             overflow: Overflow::default(),
         }
@@ -345,6 +371,56 @@ impl Balance {
         if short == (self.debt <= 0) {
             self.debt += if short { elapsed } else { -long_cost * elapsed };
         }
+    }
+
+    fn pick<const FAIR: bool>(
+        &mut self,
+        fifo: &mut Fifo<'_>,
+        worker: &mut Worker<'_>,
+        fair: &mut fair::Fair,
+        final_check: bool,
+    ) -> Steal<(Ready, bool)> {
+        self.searches = self.searches.wrapping_add(1);
+        let prefer_long = self.debt > 0;
+        let skip = prefer_long && !final_check && self.defer > 0;
+        let first_short = !prefer_long || skip;
+        let mut miss = Steal::Empty;
+        for short in [first_short, !first_short] {
+            // Only skip speculative reservations on apparently empty peers.
+            // Bypass hints every 64 dispatches and always before sleeping.
+            let full_search = final_check || self.searches.is_multiple_of(64);
+            // Long submissions and demotions set the injector hint
+            // before publication. Even a stale zero cannot skip the
+            // registered search or the periodic full probe.
+            if FAIR && !short && !full_search && worker.pool.used.load(Relaxed) == 0 {
+                continue;
+            }
+            let result = if FAIR {
+                if short {
+                    fair.next_short(worker, fifo, full_search)
+                } else {
+                    fair.next_long(worker.pool, full_search)
+                }
+            } else if short {
+                fifo.next(full_search)
+            } else {
+                worker.next()
+            };
+            match result {
+                Steal::Success(task) => {
+                    if !short {
+                        self.defer = 0;
+                    } else if skip {
+                        self.defer -= 1;
+                    }
+                    return Steal::Success((task, short));
+                }
+                Steal::Retry => miss = Steal::Retry,
+                Steal::Empty if !short => self.defer = 7,
+                Steal::Empty => {}
+            }
+        }
+        miss
     }
 }
 
