@@ -12,6 +12,7 @@ fn test_pools(n: usize) -> impl Iterator<Item = Executor> {
     [Policy::Local, Policy::Fifo, Policy::Eevdf]
         .into_iter()
         .map(move |policy| Executor::new(n, policy).unwrap())
+        .chain(std::iter::once_with(move || Executor::adaptive(n).unwrap()))
         .chain([1, 50_000_000].into_iter().map(move |ns| {
             Executor::two_class(
                 n,
@@ -48,6 +49,16 @@ fn test_pools(n: usize) -> impl Iterator<Item = Executor> {
             )
             .unwrap()
         }))
+        .chain(
+            [false, true]
+                .into_iter()
+                .map(move |demote| exchange::pool(n, 4, demote)),
+        )
+        .chain(
+            [false, true]
+                .into_iter()
+                .map(move |demote| exchange::clock_pool(n, 4, demote)),
+        )
         .chain(std::iter::once_with(move || {
             Executor::three_class_with_short_wait(
                 n,
@@ -59,6 +70,11 @@ fn test_pools(n: usize) -> impl Iterator<Item = Executor> {
             )
             .unwrap()
         }))
+        .chain(
+            three::ORDERS
+                .into_iter()
+                .map(move |order| three::pool(n, order)),
+        )
 }
 
 fn recv<T>(rx: &Receiver<T>) -> T {
@@ -971,5 +987,7 @@ fn every_waiting_id_can_replace_a_resident() {
 }
 
 mod admission;
+mod exchange;
 mod fair;
 mod placement;
+mod three;
