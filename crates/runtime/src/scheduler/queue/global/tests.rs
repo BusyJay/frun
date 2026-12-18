@@ -437,6 +437,7 @@ fn final_ticket_cannot_wrap_or_be_reissued() {
     q.cursors.issued.store(LIMIT - 1, Relaxed);
     assert_eq!(q.cursors.reserve(&mut permit), LIMIT - 1);
     q.cursors.claimed.store(LIMIT, Relaxed);
+    assert_eq!(q.try_push(7), Err(7));
     let denied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| q.push(9)));
     assert!(denied.is_err());
     assert_eq!(q.cursors.issued.load(Relaxed), LIMIT);
@@ -476,4 +477,33 @@ fn repeated_submissions_share_a_producer() {
     assert_eq!(q.pop_batch(&mut tasks, 16), 2);
     assert_eq!(tasks, [1, 2]);
     assert_eq!(q.pop(), None);
+}
+
+#[cfg(feature = "experimental")]
+#[test]
+fn private_refill_respects_spare_capacity_order_and_block_end() {
+    let q = GlobalQueue::with_block_size(3).unwrap();
+    let mut dst = std::collections::VecDeque::with_capacity(2);
+    for i in 0..7 {
+        q.push(i);
+    }
+    dst.push_back(99);
+    q.refill(&mut dst, 16);
+    assert_eq!(dst, [99, 0]);
+    q.refill(&mut dst, 16);
+    assert_eq!(dst, [99, 0]);
+    dst.clear();
+    q.refill(&mut dst, 1);
+    assert_eq!(dst.pop_front(), Some(1));
+    q.refill(&mut dst, 16);
+    assert_eq!(dst, [2]);
+    for i in 3..7 {
+        q.refill(&mut dst, 16);
+        if i == 3 {
+            assert_eq!(dst.pop_front(), Some(2));
+        }
+        assert_eq!(dst.pop_front(), Some(i));
+    }
+    q.refill(&mut dst, 16);
+    assert!(dst.is_empty());
 }

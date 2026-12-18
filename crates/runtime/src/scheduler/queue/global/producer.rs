@@ -32,15 +32,21 @@ thread_local! {
 }
 
 impl Cursors {
-    pub(super) fn reserve(&self, _permit: &mut Permit) -> usize {
+    #[cfg(test)]
+    pub(super) fn reserve(&self, permit: &mut Permit) -> usize {
+        self.try_reserve(permit)
+            .expect("queue lifetime ticket limit reached")
+    }
+
+    fn try_reserve(&self, _permit: &mut Permit) -> Option<usize> {
         // At most LIMIT issued tickets plus LIMIT transient excess
         // increments. A permit can have only one unrefunded excess.
-        let ticket = self.issued.fetch_add(1, Relaxed);
+        let ticket = self.issued.fetch_add(1, TICKET_ORDER);
         if ticket >= LIMIT {
             self.issued.fetch_sub(1, Relaxed);
-            panic!("queue lifetime ticket limit reached");
+            return None;
         }
-        ticket
+        Some(ticket)
     }
 }
 
@@ -50,7 +56,10 @@ pub struct Producer<'a, T>(&'a GlobalQueue<T>, Permit);
 impl<T> Producer<'_, T> {
     /// Submit with the same lifetime ticket limit as [`GlobalQueue::push`].
     pub fn push(&mut self, item: T) {
-        self.0.issue(&mut self.1, item);
+        assert!(
+            self.0.issue(&mut self.1, item).is_ok(),
+            "queue lifetime ticket limit reached"
+        );
     }
 }
 
@@ -65,21 +74,33 @@ impl<T> GlobalQueue<T> {
     /// # Panics
     /// Panics after `isize::MAX` successful submissions over the queue lifetime.
     pub fn push(&self, item: T) {
+        assert!(
+            self.try_push(item).is_ok(),
+            "queue lifetime ticket limit reached"
+        );
+    }
+
+    /// Return ownership if the lifetime ticket budget is exhausted.
+    pub(in crate::scheduler) fn try_push(&self, item: T) -> Result<(), T> {
         let mut item = Some(item);
-        let _ = LOCAL.try_with(|local| {
-            if let Ok(mut permit) = local.try_borrow_mut() {
-                self.issue(&mut permit, item.take().unwrap());
-            }
+        let result = LOCAL.try_with(|local| {
+            local
+                .try_borrow_mut()
+                .ok()
+                .map(|mut permit| self.issue(&mut permit, item.take().unwrap()))
         });
-        if let Some(item) = item {
-            self.producer().push(item);
+        match result {
+            Ok(Some(result)) => result,
+            _ => self.issue(&mut Permit::new(), item.unwrap()),
         }
     }
 
-    fn issue(&self, permit: &mut Permit, item: T) {
+    fn issue(&self, permit: &mut Permit, item: T) -> Result<(), T> {
         let end = self.cursors.tail_end.load(Acquire);
         let raw = self.tail.load(Acquire);
-        let ticket = self.cursors.reserve(permit);
+        let Some(ticket) = self.cursors.try_reserve(permit) else {
+            return Err(item);
+        };
         // SAFETY: this call owns the unique outstanding reservation.
         unsafe { self.publish(raw, end, ticket, item) };
         // Every reported end remains a lower bound because tickets never
@@ -88,6 +109,7 @@ impl<T> GlobalQueue<T> {
         if (ticket + 1).is_multiple_of(64) {
             self.cursors.reserved_hint.store(ticket + 1, Relaxed);
         }
+        Ok(())
     }
 
     // SAFETY: sample end then tail, both with Acquire, before reserving

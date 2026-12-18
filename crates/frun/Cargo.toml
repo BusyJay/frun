@@ -10,3 +10,6 @@ description = "A performance-first, work-stealing async runtime for Rust."
 [dependencies]
 frun-runtime.workspace = true
 frun-sync.workspace = true
+
+[features]
+experimental = ["frun-runtime/experimental"]
