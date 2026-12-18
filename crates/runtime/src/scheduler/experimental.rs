@@ -1,8 +1,708 @@
 //! Experimental work-stealing executor. See RFC 0006.
+//!
+//! ```
+//! use frun_runtime::experimental::{Executor, Policy, yield_now};
+//! let pool = Executor::new(2, Policy::Eevdf).unwrap();
+//! let (tx, rx) = std::sync::mpsc::channel();
+//! let join = pool.spawner().spawn(async { yield_now().await; 42 }).unwrap();
+//! pool.spawner().spawn_detached(async move {
+//!     tx.send(join.await.unwrap()).unwrap();
+//! }).unwrap();
+//! assert_eq!(rx.recv().unwrap(), 42);
+//! ```
 mod clock;
+mod controls;
 mod join;
 mod parking;
 mod rank;
 mod task;
 mod tuning;
 use tuning::Budget;
+
+use super::{
+    queue::{Full, GlobalQueue, LocalQueue, Steal, Stealer},
+    worker::{REFILL, WorkerQueues},
+};
+use crossbeam_utils::CachePadded;
+pub use join::{Join, JoinError};
+use parking::Parking;
+use rank::{CAP, Rank};
+use std::{
+    collections::{HashMap, VecDeque},
+    future::{Future, poll_fn},
+    io,
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{
+            AtomicBool, AtomicUsize,
+            Ordering::{Acquire, Relaxed, Release},
+        },
+    },
+    task::Poll,
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+use task::{Outcome, Ready, Runnable, Task, Work};
+
+type Packet = rank::Packet<Runnable>;
+
+/// Scheduling policy for an experimental executor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Policy {
+    /// RFC 0004 local-first selection, including its strict local preference.
+    Local,
+    /// FIFO control with the same admission and transfers as Eevdf.
+    Fifo,
+    /// Equal weights, adaptive scan and bitmap, with periodic injector checks.
+    Eevdf,
+}
+
+const SLICE: Duration = Duration::from_micros(8);
+const SHARDS: usize = 32;
+const INJECTORS: usize = 4;
+const SUBMITTERS: usize = 8;
+const BATCH: usize = 8;
+const BALANCE_INTERVAL: usize = 32;
+// Keep this poll budget local to the platform measured in the wake tests.
+const WAKE_PROBES: usize = 128;
+const MAX_SKIP: u8 = 31;
+
+/// Submission failed because the executor stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Closed;
+
+// Distinct producer threads need not write the same Arc header on
+// every submission. Collisions and thread-local teardown are harmless.
+struct Submitter {
+    pool: Arc<Shared>,
+    queue: usize,
+}
+
+type Submission = CachePadded<Submitter>;
+thread_local! {
+    static SUBMITTER: usize = {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        NEXT.fetch_add(1, Relaxed) % SUBMITTERS
+    };
+}
+
+/// A non-owning submission handle. Clones do not prevent shutdown.
+#[derive(Clone)]
+pub struct Spawner(Arc<[Weak<Submission>; SUBMITTERS]>);
+
+enum Admission {
+    Default,
+    Slice(Duration),
+}
+
+impl Spawner {
+    /// Submit a future with the default service slice.
+    pub fn spawn<F>(&self, future: F) -> Result<Join<F::Output>, Closed>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.spawn_at(future, Admission::Default)
+    }
+
+    fn spawn_at<F>(&self, future: F, admission: Admission) -> Result<Join<F::Output>, Closed>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let (join, work) = join::wrap(future);
+        self.submit(work, admission)?;
+        Ok(join)
+    }
+
+    /// A shorter service request favors earlier virtual deadlines. It
+    /// cannot preempt a poll. A zero slice is treated as one nanosecond.
+    pub fn spawn_with_slice<F>(&self, slice: Duration, future: F) -> Result<Join<F::Output>, Closed>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.spawn_at(future, Admission::Slice(slice))
+    }
+
+    /// Submit work without allocating a result slot.
+    pub fn spawn_detached(
+        &self,
+        future: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<(), Closed> {
+        self.submit(Work::Detached(Box::pin(future)), Admission::Default)
+    }
+
+    fn submit(&self, work: Work, admission: Admission) -> Result<(), Closed> {
+        let index = SUBMITTER.try_with(|&i| i).unwrap_or(0);
+        let submitter = self.0[index].upgrade().ok_or(Closed)?;
+        let pool = &submitter.pool;
+        if pool.stopped() {
+            return Err(Closed);
+        }
+        let slice = match admission {
+            Admission::Slice(s) => s.max(Duration::from_nanos(1)),
+            _ => SLICE,
+        };
+        let item = Packet::Fresh(Runnable::new(work), slice);
+        pool.publish_on(submitter.queue, item);
+        Ok(())
+    }
+}
+
+/// Offer another selection opportunity. The caller must propagate
+/// Pending to the outer poll. Another task need not run first.
+pub async fn yield_now() {
+    let mut yielded = false;
+    poll_fn(|cx| {
+        if yielded {
+            Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+/// Owns a fixed-size worker pool. Drop closes admission and cancels
+/// unfinished tasks. A non-worker drop waits for running polls to return.
+pub struct Executor {
+    shared: Arc<Shared>,
+    threads: Vec<JoinHandle<()>>,
+    // Keep the strong ends outside Shared. Otherwise this would make
+    // a cycle and retain unpolled futures after shutdown.
+    _submitters: [Arc<Submission>; SUBMITTERS],
+    spawner: Spawner,
+}
+
+impl Executor {
+    fn build(workers: usize, policy: Policy) -> io::Result<Self> {
+        if workers == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "zero workers"));
+        }
+        let (locals, peers): (Vec<_>, Vec<_>) = (0..workers)
+            .map(|_| LocalQueue::new(CAP).expect("valid local capacity"))
+            .unzip();
+        let shared = Arc::new(Shared {
+            // Limit the cost of initializing a block on a live submission.
+            global: (0..workers.min(INJECTORS))
+                .map(|_| GlobalQueue::with_block_size(256).expect("valid injector block size"))
+                .collect(),
+            used: AtomicUsize::new(0),
+            peers,
+            loads: (0..workers)
+                .map(|_| CachePadded::new(AtomicUsize::new(0)))
+                .collect(),
+            closed: AtomicBool::new(false),
+            parking: Parking::new(workers),
+            live: std::array::from_fn(|_| Mutex::new(HashMap::new())),
+            exhausted: AtomicBool::new(false),
+            excess: Mutex::new(VecDeque::new()),
+        });
+        let submitters = std::array::from_fn(|i| {
+            Arc::new(CachePadded::new(Submitter {
+                pool: shared.clone(),
+                queue: i % shared.global.len(),
+            }))
+        });
+        let spawner = Spawner(Arc::new(std::array::from_fn(|i| {
+            Arc::downgrade(&submitters[i])
+        })));
+        let mut pool = Self {
+            _submitters: submitters,
+            spawner,
+            shared,
+            threads: Vec::new(),
+        };
+        for (i, local) in locals.into_iter().enumerate() {
+            let shared = pool.shared.clone();
+            let worker = thread::Builder::new()
+                .name(format!("frun-{i}"))
+                .spawn(move || Worker::run(&shared, i, local, policy))?;
+            pool.threads.push(worker);
+        }
+        Ok(pool)
+    }
+
+    /// Obtain a clonable handle suitable for use from any thread.
+    pub fn spawner(&self) -> Spawner {
+        self.spawner.clone()
+    }
+}
+
+impl Drop for Executor {
+    fn drop(&mut self) {
+        let pool = &self.shared;
+        pool.closed.store(true, Release);
+        pool.parking.wake_all();
+        // A future may drop its own executor. Never join ourselves or
+        // block a worker waiting for a sibling that depends on this poll.
+        if !self
+            .threads
+            .iter()
+            .any(|w| w.thread().id() == thread::current().id())
+        {
+            for worker in self.threads.drain(..) {
+                let _ = worker.join();
+            }
+        }
+        for shard in &pool.live {
+            let tasks = std::mem::take(&mut *shard.lock().unwrap());
+            for task in tasks.into_values() {
+                task.close()
+            }
+        }
+    }
+}
+
+struct Shared {
+    global: Box<[GlobalQueue<Packet>]>,
+    used: AtomicUsize,
+    peers: Vec<Stealer<Packet>>,
+    loads: Box<[CachePadded<AtomicUsize>]>,
+    closed: AtomicBool,
+    parking: Parking,
+    live: [Mutex<HashMap<usize, Arc<Task>>>; SHARDS],
+    exhausted: AtomicBool,
+    excess: Mutex<VecDeque<Packet>>,
+}
+
+impl Shared {
+    fn stopped(&self) -> bool {
+        self.closed.load(Acquire)
+    }
+
+    fn register(&self, task: &Arc<Task>) -> bool {
+        let key = Arc::as_ptr(task).addr();
+        let mut live = self.live[(key >> 6) % SHARDS].lock().unwrap();
+        if self.stopped() {
+            return false;
+        }
+        live.insert(key, task.clone());
+        true
+    }
+
+    fn retire(&self, task: &Arc<Task>) {
+        let key = Arc::as_ptr(task).addr();
+        self.live[(key >> 6) % SHARDS].lock().unwrap().remove(&key);
+    }
+
+    fn publish(&self, item: impl Into<Packet>) {
+        if !self.stopped() {
+            self.publish_on(0, item.into());
+        }
+    }
+
+    // The caller observed an open pool and holds a strong reference
+    // throughout publication, including if shutdown races this push.
+    fn publish_on(&self, index: usize, item: Packet) {
+        // Set each hint once. A stale read can only defer a new source
+        // until the next periodic search. No RMW in the steady state.
+        let bit = 1 << index;
+        if self.used.load(Relaxed) & bit == 0 {
+            self.used.fetch_or(bit, Relaxed);
+        }
+        // The global queue already issues one ticket for every push.
+        // Avoid a duplicate reservation on a second shared cache line.
+        if self.exhausted.load(Relaxed) {
+            self.excess.lock().unwrap().push_back(item);
+        } else if let Err(item) = self.global[index].try_push(item) {
+            self.exhausted.store(true, Relaxed);
+            self.excess.lock().unwrap().push_back(item);
+        } else {
+            self.parking.signal_after_ticket();
+            return;
+        }
+        // Overflow storage has no reservation to pair with registration.
+        self.parking.signal();
+    }
+
+    fn excess(&self) -> Option<Packet> {
+        if self.exhausted.load(Relaxed) {
+            self.excess.lock().unwrap().pop_front()
+        } else {
+            None
+        }
+    }
+}
+
+// Probe at most once after a resumed task went idle and the ordinary
+// search missed. A sparse producer should not cost a full spin window
+// on every wake. Double the interval on misses, reset it on a hit.
+#[derive(Default)]
+struct WakeProbe {
+    skip: u8,
+    remaining: u8,
+}
+
+impl WakeProbe {
+    fn search<T>(&mut self, mut pop: impl FnMut() -> Option<T>) -> Option<T> {
+        if self.remaining != 0 {
+            self.remaining -= 1;
+            return None;
+        }
+        for _ in 0..WAKE_PROBES {
+            std::hint::spin_loop();
+            if let Some(item) = pop() {
+                self.skip = 0;
+                return Some(item);
+            }
+        }
+        self.remaining = self.skip;
+        self.skip = (2 * self.skip + 1).min(MAX_SKIP);
+        None
+    }
+}
+
+// Keep most refills on one injector, but give every other injector
+// first choice periodically even when the preferred one never empties.
+struct Sources {
+    home: usize,
+    searches: usize,
+}
+
+impl Sources {
+    fn order<'a, T>(&mut self, queues: &'a [T]) -> impl Iterator<Item = &'a T> + use<'a, T> {
+        let turn = self.searches;
+        self.searches = turn.wrapping_add(1);
+        let start = if turn % BATCH == BATCH - 1 {
+            (turn / BATCH) % queues.len()
+        } else {
+            self.home
+        };
+        let (before, after) = queues.split_at(start);
+        after.iter().chain(before)
+    }
+}
+
+struct Worker<'a> {
+    sources: Sources,
+    pool: &'a Arc<Shared>,
+    public: WorkerQueues<'a, Packet>,
+    private: Option<Rank<Runnable>>,
+    staged: Option<VecDeque<Packet>>,
+    id: usize,
+    step: usize,
+    peer: usize,
+    revealed: bool,
+    offered: bool,
+}
+
+impl<'a> Worker<'a> {
+    fn run(pool: &'a Arc<Shared>, id: usize, local: LocalQueue<Packet>, policy: Policy) {
+        pool.parking.attach(id);
+        let home = id % pool.global.len();
+        let mut worker = Self {
+            sources: Sources { home, searches: 0 },
+            id,
+            pool,
+            public: WorkerQueues::new(local, &pool.global[home], &pool.peers, id),
+            staged: (pool.peers.len() == 1 && policy != Policy::Local)
+                .then(|| VecDeque::with_capacity(REFILL)),
+            private: (policy != Policy::Local).then(|| Rank::new(policy == Policy::Fifo)),
+            step: 0,
+            peer: id,
+            revealed: false,
+            offered: false,
+        };
+        let mut first = task::FirstPoll::default();
+        let mut clock = clock::Clock::new();
+        let mut probe = WakeProbe::default();
+        let mut probe_wake = false;
+        while !pool.stopped() {
+            let result = match worker.next() {
+                Steal::Empty => {
+                    // A single claim leaves a concurrent burst available to
+                    // peers. On a miss, wait still registers and searches
+                    // again before parking.
+                    if std::mem::take(&mut probe_wake)
+                        && let Some(item) = probe.search(|| pool.global[0].pop())
+                    {
+                        Steal::Success(worker.start_batch(item))
+                    } else {
+                        worker.wait()
+                    }
+                }
+                found => found,
+            };
+            let mut entry = match result {
+                Steal::Success(entry) => entry,
+                Steal::Retry => {
+                    thread::yield_now();
+                    continue;
+                }
+                // After waking, search as an active worker before
+                // offering another idle registration. Otherwise a burst
+                // can assign multiple notifications to one worker.
+                Steal::Empty => continue,
+            };
+            worker.step = worker.step.wrapping_add(1);
+            // Announce new parallel work unconditionally. A local hit
+            // with a previously announced backlog needs no notification
+            // unless another worker has gone idle.
+            let revealed = std::mem::take(&mut worker.revealed);
+            if pool.peers.len() > 1 && (revealed || pool.parking.has_idle()) {
+                // A single refill can absorb several submissions whose
+                // original wakeups raced this worker's registration.
+                // Hand one notification to each remaining public item.
+                pool.parking.signal_many(worker.public.public_slots());
+            }
+            let outcome = Task::run(&mut entry, pool, &mut first, &mut clock, |time, _, _| {
+                (
+                    false,
+                    worker.private.as_mut().map_or(time.v, |q| q.finish(*time)),
+                )
+            });
+            probe_wake = cfg!(all(target_os = "linux", target_arch = "x86_64"))
+                && matches!(outcome, Outcome::ResumedIdle);
+            if matches!(outcome, Outcome::Requeue) && !pool.stopped() {
+                if let Some(rank) = &mut worker.private {
+                    if rank.len() == CAP {
+                        // A full-set probe admitted a replacement. Transfer
+                        // the task that actually got service to the injector.
+                        entry.time.shift(-rank.reference());
+                        pool.publish(entry)
+                    } else {
+                        rank.insert(entry)
+                    }
+                } else if let Err(Full(item)) = worker.public.try_push(entry.into()) {
+                    pool.publish(item)
+                }
+            }
+        }
+    }
+
+    fn wait(&mut self) -> Steal<Ready> {
+        let pool = self.pool;
+        pool.parking.register(self.id);
+        if pool.stopped() {
+            pool.parking.withdraw(self.id);
+            return Steal::Empty;
+        }
+        let result = self.search();
+        if matches!(result, Steal::Empty) {
+            pool.parking.sleep(self.id);
+        }
+        pool.parking.withdraw(self.id);
+        match result {
+            Steal::Success(entry) => Steal::Success(self.start_batch(entry)),
+            Steal::Empty => Steal::Empty,
+            Steal::Retry => Steal::Retry,
+        }
+    }
+
+    fn refill(pool: &Shared, staged: &mut VecDeque<Packet>) -> Option<Packet> {
+        if staged.is_empty() {
+            pool.global[0].refill(staged, REFILL);
+        }
+        staged.pop_front()
+    }
+
+    fn search(&mut self) -> Steal<Packet> {
+        if let Some(item) = self.pool.excess() {
+            Steal::Success(item)
+        } else if let Some(staged) = &mut self.staged {
+            Self::refill(self.pool, staged).map_or(Steal::Empty, Steal::Success)
+        } else if let Some(item) = self.public.pop_local() {
+            Steal::Success(item)
+        } else {
+            // A refill or a steal starts a new public batch.
+            self.offered = false;
+            let found = self
+                .public
+                .refill_or_steal(self.sources.order(&self.pool.global), |_| true);
+            self.revealed = matches!(found, Steal::Success(_));
+            found
+        }
+    }
+
+    fn start_batch(&mut self, packet: Packet) -> Ready {
+        let Some(rank) = &mut self.private else {
+            return packet.unpack();
+        };
+        let mut entry = rank.unpack(packet);
+        // With peers, keep the entire refill suffix stealable across
+        // the first poll. The only admitted task wins by construction.
+        let Some(staged) = &mut self.staged else {
+            entry.time.shift(rank.mean());
+            return entry;
+        };
+        rank.admit(entry);
+        for _ in 1..BATCH {
+            let Some(item) = staged.pop_front() else {
+                break;
+            };
+            rank.admit(rank.unpack(item));
+        }
+        self.pick()
+    }
+
+    // A single hot continuation can prevent the ordinary idle steal path
+    // indefinitely. Sample one peer without skipping an injector probe.
+    fn balance(&mut self, private: usize) -> Option<Packet> {
+        let n = self.pool.peers.len();
+        let load = private + self.public.public_slots();
+        // Hints may lag, including after a peer drains its private set.
+        // A pinned slot can also inflate the count. Only a successful
+        // steal transfers an item. A difference of one needs no transfer.
+        self.pool.loads[self.id].store(load, Relaxed);
+        self.peer = (self.peer + 1) % n;
+        if self.peer == self.id {
+            self.peer = (self.peer + 1) % n;
+        }
+        if private < CAP
+            && load + 1 < self.pool.loads[self.peer].load(Relaxed)
+            && let Steal::Success(item) = self.pool.peers[self.peer].steal()
+        {
+            return Some(item);
+        }
+        None
+    }
+
+    // The flag identifies a public entry previously selected by this
+    // worker for a peer. A reclaimed offer must run on this turn.
+    fn incoming(&mut self, len: usize) -> Option<(Packet, bool)> {
+        let probe = self.step.is_multiple_of(BATCH);
+        let halfway = self.step % BATCH == BATCH / 2;
+        // At capacity avoid evicting a task on every self-wake.
+        if len == CAP && !probe && !halfway {
+            return None;
+        }
+        if self.step % BALANCE_INTERVAL == 3
+            && self.pool.peers.len() > 1
+            && let Some(item) = self.balance(len)
+        {
+            return Some((item, false));
+        }
+        let mut inject = || {
+            self.pool
+                .excess()
+                .or_else(|| {
+                    // A busy worker should not inspect three unused
+                    // injectors on every yield. Periodic probes, refills
+                    // and the final search ignore this advisory hint.
+                    if !probe {
+                        let used = self.pool.used.load(Relaxed);
+                        if used.is_power_of_two() {
+                            return self.pool.global[used.trailing_zeros() as usize].pop();
+                        }
+                    }
+                    self.sources
+                        .order(&self.pool.global)
+                        .find_map(GlobalQueue::pop)
+                })
+                .map(|t| (t, false))
+        };
+        if let Some(staged) = &mut self.staged {
+            // A periodic probe still samples new arrivals ahead of the
+            // staged suffix. At the halfway point only use staged work
+            // if the private set is full.
+            if staged.is_empty() && (len < CAP || probe) {
+                return self
+                    .pool
+                    .excess()
+                    .or_else(|| Self::refill(self.pool, staged))
+                    .map(|t| (t, false));
+            }
+            if probe && let Some(item) = inject() {
+                return Some(item);
+            }
+            return staged.pop_front().map(|t| (t, false));
+        }
+        let mut local = || self.public.pop_local().map(|t| (t, self.offered));
+        if probe {
+            inject().or_else(local)
+        } else if halfway {
+            local().or_else(|| (len < CAP).then(inject).flatten())
+        } else if self.offered {
+            // Leave a handle for a peer until the next rotation.
+            inject()
+        } else {
+            local().or_else(inject)
+        }
+    }
+
+    #[inline]
+    fn next(&mut self) -> Steal<Ready> {
+        // Only the sole ranked worker stages work. Between probes,
+        // it can consume one packet directly while there is space.
+        // A miss, a full set or a probe uses the usual admission rules.
+        if let Some(staged) = &mut self.staged
+            && !self.step.is_multiple_of(BATCH)
+            && !staged.is_empty()
+            && let Some(rank) = self.private.as_mut()
+            && (1..CAP).contains(&rank.len())
+        {
+            return Steal::Success(rank.admit_and_take(rank.unpack(staged.pop_front().unwrap())));
+        }
+        self.select()
+    }
+
+    fn select(&mut self) -> Steal<Ready> {
+        let len = self.private.as_ref().map_or(0, Rank::len);
+        if len == 0 {
+            return match self.search() {
+                Steal::Success(entry) => Steal::Success(self.start_batch(entry)),
+                Steal::Empty => Steal::Empty,
+                Steal::Retry => Steal::Retry,
+            };
+        }
+        let incoming = self.incoming(len);
+        let rank = self.private.as_mut().unwrap();
+        if let Some((packet, offered)) = incoming {
+            let mut item = rank.unpack(packet);
+            if offered {
+                // This owner already selected the task for dispatch. If
+                // nobody stole it, deferring it to the back of the queue
+                // can make the same tasks miss every rotation.
+                item.time.shift(rank.mean());
+                self.expose();
+                return Steal::Success(item);
+            }
+            if len == CAP {
+                let next = self.pick();
+                self.private.as_mut().unwrap().admit(item);
+                return Steal::Success(next);
+            }
+            // With peers, pick must also expose work for stealing.
+            if self.pool.peers.len() == 1 {
+                return Steal::Success(rank.admit_and_take(item));
+            }
+            rank.admit(item);
+        }
+        Steal::Success(self.pick())
+    }
+
+    fn pick(&mut self) -> Ready {
+        let next = self.private.as_mut().unwrap().take().unwrap();
+        self.expose();
+        next
+    }
+
+    fn expose(&mut self) {
+        let rank = self.private.as_mut().unwrap();
+        if rank.len() > 0 && self.pool.peers.len() > 1 && self.public.public_slots() == 0 {
+            // A peer may be searching, or about to park. Waiting for
+            // a sleeper count before sharing could strand the entire
+            // batch behind a single blocking poll.
+            self.revealed = true;
+            self.offered = true;
+            let count = if self.pool.parking.has_idle() {
+                rank.len().div_ceil(2).min(BATCH)
+            } else {
+                1
+            };
+            for _ in 0..count {
+                let item = rank.export().unwrap();
+                if let Err(Full(item)) = self.public.try_push_front(item.into()) {
+                    self.pool.publish(item);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
