@@ -606,22 +606,22 @@ mod tests {
 
         let pool = Executor::new(1, Policy::Local).unwrap();
         let spawn = pool.spawner();
-        let (started, ready) = mpsc::channel();
-        let (release, blocked) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
         spawn
             .spawn_detached(async move {
-                started.send(()).unwrap();
-                blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+                started_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             })
             .unwrap();
-        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         spawn.spawn_detached(async {}).unwrap();
         pool.shared
             .exhausted
             .store(true, std::sync::atomic::Ordering::Relaxed);
         spawn.spawn_detached(async {}).unwrap();
         let depth = pool.shared.long_backlog();
-        release.send(()).unwrap();
+        release_tx.send(()).unwrap();
         assert_eq!(depth, 2);
     }
 
