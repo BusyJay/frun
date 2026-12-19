@@ -1,14 +1,19 @@
 //! Publish a sleeper before the final search. Clear its bit before
 //! unparking it so a burst cannot keep notifying the same sleeper.
+use crate::scheduler::queue::TICKET_ORDER;
 use crossbeam_utils::CachePadded;
+#[cfg(frun_loom)]
+use loom::{
+    sync::atomic::AtomicUsize,
+    thread::{self, Thread},
+};
+use std::sync::{
+    OnceLock,
+    atomic::Ordering::{AcqRel, Acquire, Relaxed},
+};
+#[cfg(not(frun_loom))]
 use std::{
-    sync::{
-        OnceLock,
-        atomic::{
-            AtomicUsize,
-            Ordering::{AcqRel, Acquire, Relaxed, SeqCst},
-        },
-    },
+    sync::atomic::AtomicUsize,
     thread::{self, Thread},
 };
 
@@ -34,7 +39,7 @@ impl Parking {
     }
 
     pub fn register(&self, id: usize) {
-        self.idle[id / BITS].fetch_or(1 << (id % BITS), SeqCst);
+        self.idle[id / BITS].fetch_or(1 << (id % BITS), TICKET_ORDER);
     }
 
     pub fn withdraw(&self, id: usize) {
@@ -66,7 +71,7 @@ impl Parking {
     // its SeqCst registration and final empty check. A worker that finds
     // an outstanding ticket waits for its publication before reading it.
     pub fn signal_after_ticket(&self) {
-        if self.idle.iter().any(|word| word.load(SeqCst) != 0) {
+        if self.idle.iter().any(|word| word.load(TICKET_ORDER) != 0) {
             self.signal();
         }
     }
@@ -125,7 +130,83 @@ impl Parking {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, frun_loom))]
+mod model {
+    use super::*;
+    use crate::scheduler::queue::GlobalQueue;
+    use loom::sync::{
+        Arc,
+        atomic::{AtomicBool, fence},
+    };
+    use std::sync::atomic::Ordering::{Release, SeqCst};
+
+    // Loom 0.7 weakens SeqCst accesses to AcqRel (loom#180). Model
+    // the missing store-to-load edge only when the reservation, idle
+    // scan, registration and final ticket check use SC in production.
+    fn model_ticket_edge() {
+        if TICKET_ORDER == SeqCst {
+            fence(SeqCst);
+        }
+    }
+
+    // Keep the final search before any join. A missed publication must
+    // leave a wake for this worker or Loom will report a deadlock.
+    fn finish_search(parking: &Parking, search: impl Fn() -> bool) {
+        if !search() {
+            parking.sleep(0);
+            assert!(search());
+        }
+        parking.withdraw(0);
+        assert_eq!(parking.idle_count(), 0);
+    }
+
+    #[test]
+    fn ticket_publication_races_registration_and_search() {
+        loom::model(|| {
+            let parking = Arc::new(Parking::new(1));
+            parking.attach(0);
+            let queue = Arc::new(GlobalQueue::with_block_size(2).unwrap());
+            let publisher = {
+                let parking = parking.clone();
+                let queue = queue.clone();
+                thread::spawn(move || {
+                    queue.push(());
+                    model_ticket_edge();
+                    parking.signal_after_ticket();
+                })
+            };
+            parking.register(0);
+            model_ticket_edge();
+            finish_search(&parking, || queue.pop().is_some());
+            publisher.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn unticketed_publication_races_registration_and_search() {
+        loom::model(|| {
+            let parking = Arc::new(Parking::new(1));
+            parking.attach(0);
+            // A single ready flag models work published outside the
+            // ticket queue. Only signal's RMW orders an earlier miss
+            // of the idle bit with the worker's later registration.
+            let ready = Arc::new(AtomicBool::new(false));
+            let publisher = {
+                let parking = parking.clone();
+                let ready = ready.clone();
+                thread::spawn(move || {
+                    ready.store(true, Release);
+                    parking.signal();
+                })
+            };
+            parking.register(0);
+            finish_search(&parking, || ready.load(Acquire));
+            publisher.join().unwrap();
+        });
+    }
+}
+
+#[cfg(all(test, not(frun_loom)))]
 mod tests {
     use super::*;
 

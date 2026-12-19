@@ -180,6 +180,10 @@ impl<'a> PollWake<'a> {
 }
 
 thread_local! {
+    // A test future can prescribe the charge for its current poll.
+    #[cfg(test)]
+    pub(super) static POLL_SERVICE_NS: Cell<Option<i128>> = const { Cell::new(None) };
+
     // An identity token only. The running packet keeps this Arc alive.
     // Never dereference the pointer or publish it to another thread.
     static CURRENT: Cell<(*const Task, bool)> =
@@ -241,6 +245,8 @@ impl Task {
         let resumed = target.is_some();
         let wake = PollWake::new(first, target);
         let ((result, local), elapsed) = clock.measure(|| wake.poll_catching(&mut work));
+        #[cfg(test)]
+        let elapsed = POLL_SERVICE_NS.take().unwrap_or(elapsed);
         let notified = wake.notified.into_inner() || local;
         // Charge elapsed occupancy even on completion and unwind.
         item.time.charge(elapsed.max(1));
