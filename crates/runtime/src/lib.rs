@@ -6,7 +6,10 @@
     not(test),
     expect(
         dead_code,
-        reason = "The executor has yet to call the private scheduler"
+        reason = "Some queue operations are only used in experiments"
     )
 )]
 mod scheduler;
+
+#[cfg(all(feature = "experimental", not(frun_loom)))]
+pub use scheduler::experimental;

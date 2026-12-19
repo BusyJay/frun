@@ -2,7 +2,7 @@
 //! with the scheduler, outside the queue operations.
 use super::queue::{Full, GlobalQueue, LocalQueue, Steal, Stealer};
 
-const REFILL: usize = 16;
+pub(super) const REFILL: usize = 16;
 
 /// One local owner with borrowed access to an injector and steal handles.
 /// A successful selection transfers exactly one task to the caller.
@@ -60,31 +60,67 @@ impl<'a, T> WorkerQueues<'a, T> {
             .or_else(|| self.local.refill_from::<REFILL>(self.global))
         {
             Some(task) => Steal::Success(task),
-            None => self.search_peers(),
+            None => search_peers(&mut self.local, self.peers, &mut self.seed, |_| true),
+        }
+    }
+}
+
+// Keep the peer scan out of the common local hit and refill paths.
+#[inline(never)]
+pub(super) fn search_peers<T>(
+    local: &mut LocalQueue<T>,
+    peers: &[Stealer<T>],
+    seed: &mut usize,
+    consider: impl Fn(&Stealer<T>) -> bool,
+) -> Steal<T> {
+    if peers.is_empty() {
+        return Steal::Empty;
+    }
+    let mut x = *seed;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *seed = x;
+    let (before, after) = peers.split_at(x % peers.len());
+    let mut miss = Steal::Empty;
+    for peer in after.iter().chain(before) {
+        if !consider(peer) {
+            continue;
+        }
+        match peer.steal_batch_and_pop(local) {
+            Steal::Empty => {}
+            Steal::Retry => miss = Steal::Retry,
+            success => return success,
+        }
+    }
+    miss
+}
+
+#[cfg(all(feature = "experimental", not(frun_loom)))]
+impl<T> WorkerQueues<'_, T> {
+    // The owner has already missed on its local queue. A miss on one
+    // injector leaves the deque empty for the next refill attempt.
+    pub(super) fn refill_or_steal<'a>(
+        &mut self,
+        mut sources: impl Iterator<Item = &'a GlobalQueue<T>>,
+        consider: impl Fn(&Stealer<T>) -> bool,
+    ) -> Steal<T>
+    where
+        T: 'a,
+    {
+        match sources.find_map(|q| self.local.refill_from::<REFILL>(q)) {
+            Some(item) => Steal::Success(item),
+            None => search_peers(&mut self.local, self.peers, &mut self.seed, consider),
         }
     }
 
-    // Keep the peer scan out of the common local hit and refill paths.
-    #[inline(never)]
-    fn search_peers(&mut self) -> Steal<T> {
-        if self.peers.is_empty() {
-            return Steal::Empty;
-        }
-        let mut x = self.seed;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.seed = x;
-        let (before, after) = self.peers.split_at(x % self.peers.len());
-        let mut miss = Steal::Empty;
-        for peer in after.iter().chain(before) {
-            match peer.steal_batch_and_pop(&mut self.local) {
-                Steal::Empty => {}
-                Steal::Retry => miss = Steal::Retry,
-                success => return success,
-            }
-        }
-        miss
+    pub(super) fn pop_local(&mut self) -> Option<T> {
+        self.local.pop()
+    }
+
+    // A thief may still have a claimed prefix pinned for reading.
+    pub(super) fn public_slots(&self) -> usize {
+        self.local.capacity() - self.local.spare_capacity()
     }
 }
 
