@@ -26,6 +26,10 @@ jobs:
         env:
           RUSTFLAGS: --cfg frun_loom
         run: cargo +stable test -p frun-runtime --release --lib
+      - name: Model worker registration racing with publication
+        env:
+          RUSTFLAGS: --cfg frun_loom
+        run: cargo +stable test -p frun-runtime --release --lib --features experimental -- scheduler::parking::model
       - name: Exercise the queues for targets without 64-bit atomics
         env:
           RUSTFLAGS: --cfg frun_queue_narrow

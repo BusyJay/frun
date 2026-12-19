@@ -12,3 +12,8 @@ mod worker;
     )
 )]
 mod experimental;
+
+// Exercise the worker handoff without starting the native executor.
+#[cfg(all(test, feature = "experimental", frun_loom))]
+#[path = "scheduler/experimental/parking.rs"]
+mod parking;
