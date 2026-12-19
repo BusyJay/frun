@@ -9,6 +9,7 @@ use slot::{Slot, State};
 use std::{
     cell::UnsafeCell,
     future::Future,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     pin::Pin,
     task::{Context, Poll, Waker},
 };
@@ -86,7 +87,12 @@ where
         // unwrap it. Only Pin::set or final destruction drops the future.
         let mut slot = unsafe { Pin::new_unchecked(&mut *self.future.get()) };
         let value = std::task::ready!(slot.as_mut().as_pin_mut().unwrap().poll(cx));
-        slot.set(None);
+        // Keep the unpublished output out of the future's unwind path.
+        // Its destructor may also panic. The driver still owns cancellation.
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| slot.set(None))) {
+            isolate(|| drop(value));
+            resume_unwind(payload);
+        }
         // SAFETY: the driver supplies this allocation's state. After
         // Ready the driver releases its half before invoking the waiter.
         Poll::Ready(unsafe { self.slot.prepare(state, Ok(value)) })
@@ -153,7 +159,6 @@ mod tests {
     use std::{
         cell::Cell,
         marker::PhantomPinned,
-        panic::{AssertUnwindSafe, catch_unwind},
         sync::{
             Arc,
             atomic::{AtomicUsize, Ordering::Relaxed},
@@ -397,31 +402,44 @@ mod tests {
         assert_eq!(Pin::new(&mut join).poll(&mut cx), Poll::Ready(Ok(42)));
     }
 
-    #[test]
-    fn panic_dropping_ready_future_cancels_without_double_drop() {
-        struct Bad(Arc<AtomicUsize>);
-        impl Future for Bad {
-            type Output = ();
-            fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
-                Poll::Ready(())
+    fn check_ready_future_drop_panic<T: Send + Unpin + 'static>(output: T) {
+        struct Bad<T>(Arc<AtomicUsize>, Option<T>);
+        impl<T: Unpin> Future for Bad<T> {
+            type Output = T;
+            fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<T> {
+                Poll::Ready(self.1.take().unwrap())
             }
         }
-        impl Drop for Bad {
+        impl<T> Drop for Bad<T> {
             fn drop(&mut self) {
                 self.0.fetch_add(1, Relaxed);
-                panic!("drop failed");
+                panic!("future drop failed");
             }
         }
         let drops = Arc::new(AtomicUsize::new(0));
-        let (mut join, mut work) = wrap(Bad(drops.clone()));
+        let (mut join, mut work) = wrap(Bad(drops.clone(), Some(output)));
         let mut cx = Context::from_waker(Waker::noop());
-        assert!(catch_unwind(AssertUnwindSafe(|| work.poll(&mut cx))).is_err());
+        let panic = catch_unwind(AssertUnwindSafe(|| work.poll(&mut cx))).unwrap_err();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"future drop failed"));
         drop(work);
-        assert_eq!(drops.load(Relaxed), 1);
-        assert_eq!(
+        assert!(matches!(
             Pin::new(&mut join).poll(&mut cx),
             Poll::Ready(Err(JoinError))
-        );
+        ));
+        drop(join);
+        assert_eq!(drops.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn panic_dropping_ready_future_cancels_without_double_drop() {
+        check_ready_future_drop_panic(());
+    }
+
+    #[test]
+    fn panic_dropping_ready_future_survives_panicking_output() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        check_ready_future_drop_panic(BadOutput(drops.clone()));
+        assert_eq!(drops.load(Relaxed), 1);
     }
 
     #[test]
@@ -555,15 +573,15 @@ mod tests {
         assert_eq!(drops.load(Relaxed), 1);
     }
 
-    fn drop_unclaimed_output(parent_panics: bool) -> Result<i32, JoinError> {
-        struct BadOutput(Arc<AtomicUsize>);
-        impl Drop for BadOutput {
-            fn drop(&mut self) {
-                self.0.fetch_add(1, Relaxed);
-                panic!("unclaimed output dropped");
-            }
+    struct BadOutput(Arc<AtomicUsize>);
+    impl Drop for BadOutput {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Relaxed);
+            panic!("unclaimed output dropped");
         }
+    }
 
+    fn drop_unclaimed_output(parent_panics: bool) -> Result<i32, JoinError> {
         let drops = Arc::new(AtomicUsize::new(0));
         let output = BadOutput(drops.clone());
         let (child, mut child_work) = wrap(async move { output });
