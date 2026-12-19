@@ -890,6 +890,54 @@ mod tests {
     }
 
     #[test]
+    fn service_clock_breaks_ties_by_runtime_then_rank_order_before_jumping() {
+        let mut r = Rank::new(false);
+        r.enable_clock(Budget::Fixed(Duration::from_nanos(50)));
+        r.base = 100;
+        r.admit(entry(0, 0, 1));
+        r.admit(entry(1, 0, 10));
+        r.admit(entry(2, -5, 15));
+        r.admit(entry(3, 2, 1));
+        assert_eq!(r.take().unwrap().value, 0);
+
+        // Tasks 1, 2 and 4 share deadline 110. Task 4 reuses slot
+        // zero but must follow task 2, which has the same runtime.
+        r.admit(entry(4, -5, 15));
+        r.admit(entry(5, 1, 10));
+        for id in [2, 4, 1] {
+            assert_eq!(r.take().unwrap().value, id);
+            assert_eq!(r.reference(), 100);
+        }
+        // No eligible task remains. Jump to 101 even though task 3
+        // has an earlier deadline than task 5.
+        for (id, clock) in [(5, 101), (3, 102)] {
+            assert_eq!(r.take().unwrap().value, id);
+            assert_eq!(r.reference(), clock);
+        }
+    }
+
+    #[test]
+    fn direct_import_clips_lag_and_renews_only_at_the_remaining_deadline() {
+        for lag in [-250_001, -250_000, 0, 250_000, 250_001] {
+            let mut r = Rank::<usize>::new(false);
+            r.enable_clock(Budget::Fixed(Duration::from_micros(250)));
+            r.base = 1_000_000;
+            let mut time = Service::new(Duration::from_micros(8));
+            time.charge(3_000);
+            time.shift(lag - time.v);
+            r.start_single(&mut time);
+
+            let v = 1_000_000 + lag.clamp(-250_000, 250_000);
+            assert_eq!(r.reference(), v.max(1_000_000));
+            assert_eq!((time.v, time.d), (v, v + 5_000));
+            time.charge(4_999);
+            assert_eq!(time.d, v + 5_000);
+            time.charge(1);
+            assert_eq!((time.v, time.d), (v + 5_000, v + 13_000));
+        }
+    }
+
+    #[test]
     fn service_clock_clips_imports_and_preserves_remaining_deadlines() {
         let mut r = Rank::new(false);
         r.enable_clock(Budget::Fixed(Duration::from_nanos(5)));
