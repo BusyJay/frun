@@ -72,7 +72,14 @@ impl<T: ?Sized, const DRIVER: bool> Drop for Half<T, DRIVER> {
             // release, including all uses through that owner. Only this
             // owner reconstructs the box, with its original provenance,
             // dynamic layout and drop glue. No borrows survive either drop.
-            unsafe { drop(Box::from_raw(self.0.as_ptr())) };
+            let pair = unsafe { Box::from_raw(self.0.as_ptr()) };
+            // Either owner may drop an unclaimed output, including
+            // during another task's unwind. Contain its destructor.
+            #[cfg(not(frun_loom))]
+            super::isolate(|| drop(pair));
+            // Loom destructors contain assertions that must propagate.
+            #[cfg(frun_loom)]
+            drop(pair);
         }
     }
 }

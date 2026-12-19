@@ -555,6 +555,48 @@ mod tests {
         assert_eq!(drops.load(Relaxed), 1);
     }
 
+    fn drop_unclaimed_output(parent_panics: bool) -> Result<i32, JoinError> {
+        struct BadOutput(Arc<AtomicUsize>);
+        impl Drop for BadOutput {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Relaxed);
+                panic!("unclaimed output dropped");
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let output = BadOutput(drops.clone());
+        let (child, mut child_work) = wrap(async move { output });
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(child_work.poll(&mut cx).is_ready());
+        assert_eq!(drops.load(Relaxed), 0);
+
+        let (mut parent, mut work) = wrap(async move {
+            let _child = child;
+            assert!(!parent_panics, "parent panicked");
+            42
+        });
+        // Model the worker catching a poll panic and cancelling the job.
+        let polled = catch_unwind(AssertUnwindSafe(|| work.poll(&mut cx)));
+        drop(work);
+        assert_eq!(polled.is_err(), parent_panics);
+        assert_eq!(drops.load(Relaxed), 1);
+        match Pin::new(&mut parent).poll(&mut cx) {
+            Poll::Ready(result) => result,
+            Poll::Pending => panic!("parent join was not resolved"),
+        }
+    }
+
+    #[test]
+    fn unclaimed_output_panic_preserves_parent_result() {
+        assert_eq!(drop_unclaimed_output(false), Ok(42));
+    }
+
+    #[test]
+    fn unclaimed_output_panic_during_parent_unwind_is_contained() {
+        assert_eq!(drop_unclaimed_output(true), Err(JoinError));
+    }
+
     #[test]
     fn waiter_panic_cannot_cancel_an_already_published_result() {
         struct Bad;
