@@ -38,8 +38,9 @@ A yield requests another opportunity to run. It does not promise that
 a peer runs first. A poll cannot be preempted. Dropping a join leaves
 the job running. A panic or cancellation resolves a retained join with
 `JoinError`. Dropping the pool closes admission, wakes sleepers and
-cancels unfinished work. Dropping it on a worker avoids joining the
-worker or blocking on a sibling. The [README example](../README.md)
+cancels unfinished work. A non-worker thread joins the workers.
+A worker from any frun pool skips joining because workers
+can drop each other's pools in a cycle. The [README example](../README.md)
 shows how to submit and observe work.
 
 A spawner may outlive its pool. All spawn methods consume the future.
@@ -368,7 +369,8 @@ Cover the following invariants with focused tests.
   polled and is dropped once. Check cancellation before the first poll
   and during suspension. A panic or cancellation must resolve a
   retained join with `Err(JoinError)` exactly once. Check that a worker
-  can execute another job after a task panics.
+  can execute another job after a task panics. Drop two and three pools
+  cyclically from active polls and verify that every drop returns.
 - Record the address of a `!Unpin` future at its first poll. Check it
   on subsequent polls and in `Drop` after handoff to another worker,
   including cancellation while suspended.

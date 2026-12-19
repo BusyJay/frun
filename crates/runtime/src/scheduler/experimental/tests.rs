@@ -309,6 +309,37 @@ fn shutdown_breaks_self_waker_cycles_and_resolves_join() {
 }
 
 #[test]
+fn workers_can_close_each_others_executors() {
+    for count in [2, 3] {
+        let mut pools: Vec<_> = (0..count).map(|_| Executor::adaptive(1).unwrap()).collect();
+        let spawners: Vec<_> = pools.iter().map(Executor::spawner).collect();
+        pools.rotate_left(1);
+        let running = Arc::new(std::sync::Barrier::new(count));
+        let (tx, rx) = mpsc::channel();
+        for (spawn, other) in spawners.iter().zip(pools) {
+            let running = running.clone();
+            let tx = tx.clone();
+            spawn
+                .spawn_detached(async move {
+                    // All destructors must run inside active polls. Otherwise
+                    // shutdown could cancel a neighbor before its first poll.
+                    running.wait();
+                    drop(other);
+                    tx.send(()).unwrap();
+                })
+                .unwrap();
+        }
+        drop(tx);
+        for _ in 0..count {
+            recv(&rx);
+        }
+        for spawn in spawners {
+            assert_eq!(spawn.spawn_detached(async {}), Err(Closed));
+        }
+    }
+}
+
+#[test]
 fn executor_can_close_on_its_own_worker() {
     let pool = Executor::new(2, Policy::Eevdf).unwrap();
     let spawn = pool.spawner();

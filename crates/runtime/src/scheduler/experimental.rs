@@ -83,6 +83,8 @@ struct Submitter {
 
 type Submission = CachePadded<Submitter>;
 thread_local! {
+    // Dedicated threads stay workers through queue and TLS destruction.
+    static WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SUBMITTER: usize = {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         NEXT.fetch_add(1, Relaxed) % SUBMITTERS
@@ -219,6 +221,7 @@ pub async fn yield_now() {
 
 /// Owns a fixed-size worker pool. Drop closes admission and cancels
 /// unfinished tasks. A non-worker drop waits for running polls to return.
+/// Drops on any frun worker skip joining, even across different pools.
 pub struct Executor {
     shared: Arc<Shared>,
     threads: Vec<JoinHandle<()>>,
@@ -375,13 +378,9 @@ impl Drop for Executor {
         let pool = &self.shared;
         pool.closed.store(true, Release);
         pool.parking.wake_all();
-        // A future may drop its own executor. Never join ourselves or
-        // block a worker waiting for a sibling that depends on this poll.
-        if !self
-            .threads
-            .iter()
-            .any(|w| w.thread().id() == thread::current().id())
-        {
+        // Workers in different pools can drop each other's executors.
+        // Joining any pool from a worker can close a wait cycle.
+        if !WORKER.get() {
             for worker in self.threads.drain(..) {
                 let _ = worker.join();
             }
@@ -555,6 +554,7 @@ impl<'a> Worker<'a> {
         long: Option<LocalQueue<Packet>>,
         fair: Option<(usize, ShortAdmission)>,
     ) {
+        WORKER.set(true);
         pool.parking.attach(id);
         let home = id % pool.global.len();
         let mut worker = Self {
