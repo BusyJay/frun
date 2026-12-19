@@ -460,13 +460,23 @@ impl Exchange {
         Steal::Empty
     }
 
+    fn full_for_exchange(&mut self) -> bool {
+        // The running task still occupies one slot. Count the offer for
+        // service until turn end, then check whether a peer took it before
+        // claiming a replacement. Leave offers exposed if we have room.
+        if self.long.len() + self.offers() + 1 < self.capacity {
+            return false;
+        }
+        self.reclaim();
+        self.long.len() + 1 >= self.capacity
+    }
+
     pub(super) fn retain(&mut self, pool: &Shared, mut item: Ready, due: bool, evict_max: bool) {
         if due
-            && self.long.len() + usize::from(self.origin.is_some()) + 1 >= self.capacity
+            && self.full_for_exchange()
             && let Some(next) = self.pop(pool)
         {
             if evict_max {
-                self.reclaim();
                 if let Some(outgoing) = self.long.replace_max(item, next, self.capacity) {
                     pool.publish(outgoing);
                 }
@@ -484,6 +494,48 @@ impl Exchange {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_exchange_requires_a_full_rank_after_reconciling_the_offer() {
+        use std::sync::mpsc;
+
+        let pool = Executor::new(1, Policy::Local).unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        pool.spawner()
+            .spawn_detached(async move {
+                started_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            })
+            .unwrap();
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let packet = |ns| {
+            Packet::Fresh(
+                Runnable::new(Work::Detached(Box::pin(async {}))),
+                Duration::from_nanos(ns),
+            )
+        };
+        for stolen in [true, false] {
+            let (queue, peer) = LocalQueue::new(2).unwrap();
+            let config = ExchangeConfig {
+                long_capacity: 2,
+                ..ExchangeConfig::default()
+            };
+            let mut exchange = Exchange::new(config, true, queue, 0, 1000);
+            exchange.long.admit(packet(2).unpack());
+            assert!(exchange.offer());
+            if stolen {
+                assert!(matches!(peer.steal(), Steal::Success(_)));
+            }
+            pool.shared.global[0].push(packet(3));
+            exchange.retain(&pool.shared, packet(1).unpack(), true, false);
+            let waiting = pool.shared.global[0].pop().unwrap().unpack();
+            assert_eq!(waiting.time.slice, if stolen { 3 } else { 1 });
+            assert_eq!(exchange.long.len(), if stolen { 1 } else { 2 });
+            assert_eq!(exchange.offers(), 0);
+        }
+        release_tx.send(()).unwrap();
+    }
 
     #[test]
     fn wait_cap_reserves_only_the_indivisible_part_of_a_turn() {
