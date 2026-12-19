@@ -338,7 +338,13 @@ impl Shared {
 
     fn excess(&self) -> Option<Packet> {
         if self.exhausted.load(Relaxed) {
-            self.excess.lock().unwrap().pop_front()
+            // Exhaustion redirects new publications, including requeues,
+            // to excess. Drain the finite injector backlog first so a
+            // steady stream of self-wakes cannot strand older packets.
+            self.global
+                .iter()
+                .find_map(GlobalQueue::pop)
+                .or_else(|| self.excess.lock().unwrap().pop_front())
         } else {
             None
         }
@@ -518,11 +524,15 @@ impl<'a> Worker<'a> {
     }
 
     fn search(&mut self) -> Steal<Packet> {
-        if let Some(item) = self.pool.excess() {
-            Steal::Success(item)
-        } else if let Some(staged) = &mut self.staged {
-            Self::refill(self.pool, staged).map_or(Steal::Empty, Steal::Success)
+        // Finish an existing refill before accepting overflow work.
+        // Overflow can stay nonempty even when every poll completes.
+        if let Some(staged) = &mut self.staged {
+            Self::refill(self.pool, staged)
+                .or_else(|| self.pool.excess())
+                .map_or(Steal::Empty, Steal::Success)
         } else if let Some(item) = self.public.pop_local() {
+            Steal::Success(item)
+        } else if let Some(item) = self.pool.excess() {
             Steal::Success(item)
         } else {
             // A refill or a steal starts a new public batch.

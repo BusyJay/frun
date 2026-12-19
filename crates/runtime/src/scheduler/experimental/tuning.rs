@@ -26,6 +26,25 @@ impl Budget {
         }
     }
 
+    pub(super) fn lag_bounds(self) -> io::Result<(u64, u64, u64)> {
+        let (min, initial, max) = self.bounds();
+        if !(min..=max).contains(&initial) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "lag limit must satisfy min <= initial <= max",
+            ));
+        }
+        let nanos = |value: Duration| {
+            u64::try_from(value.as_nanos()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "lag limit exceeds u64 nanoseconds",
+                )
+            })
+        };
+        Ok((nanos(min)?, nanos(initial)?, nanos(max)?))
+    }
+
     fn initial(self) -> u64 {
         self.bounds().1.as_nanos() as u64
     }

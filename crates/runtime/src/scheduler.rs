@@ -6,6 +6,11 @@ mod worker;
 #[cfg(all(feature = "experimental", not(frun_loom)))]
 pub mod experimental;
 
+// Exercise the worker handoff without starting the native executor.
+#[cfg(all(test, feature = "experimental", frun_loom))]
+#[path = "scheduler/experimental/parking.rs"]
+mod parking;
+
 // Model the joined allocation without starting the native executor.
 #[cfg(all(test, feature = "experimental", frun_loom))]
 #[path = "scheduler/experimental/join/pair.rs"]

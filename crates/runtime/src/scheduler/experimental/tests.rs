@@ -176,8 +176,17 @@ fn foreign_wake_after_parking_and_ticket_exhaustion() {
 }
 
 #[test]
+fn zero_workers_is_invalid_input() {
+    for policy in [Policy::Local, Policy::Fifo, Policy::Eevdf] {
+        assert!(matches!(
+            Executor::new(0, policy),
+            Err(err) if err.kind() == io::ErrorKind::InvalidInput
+        ));
+    }
+}
+
+#[test]
 fn join_yield_and_panic_do_not_lose_the_worker() {
-    assert!(Executor::new(0, Policy::Local).is_err());
     for pool in test_pools(1) {
         let spawn = pool.spawner();
         let (tx, rx) = mpsc::channel();
@@ -291,6 +300,96 @@ fn staged_ties_preserve_order_and_leave_room_for_a_periodic_probe() {
         };
         expected.insert(position, REFILL);
         assert_eq!(actual, expected, "{policy:?}");
+    }
+}
+
+#[test]
+fn ticket_exhaustion_does_not_strand_older_submissions() {
+    for policy in [Policy::Fifo, Policy::Eevdf] {
+        for requeue in [false, true] {
+            let pool = Executor::new(1, policy).unwrap();
+            let spawn = pool.spawner();
+            let (started, ready) = mpsc::channel();
+            let (release, blocked) = mpsc::channel();
+            spawn
+                .spawn_detached(async move {
+                    started.send(()).unwrap();
+                    recv(&blocked);
+                    // Exercise both an empty worker and a busy rank.
+                    if requeue {
+                        yield_now().await;
+                    }
+                })
+                .unwrap();
+            recv(&ready);
+            let (tx, rx) = mpsc::channel();
+            let marker = tx.clone();
+            spawn
+                .spawn_detached(async move { marker.send(true).unwrap() })
+                .unwrap();
+            pool.shared.exhausted.store(true, Relaxed);
+            // One more task than fits in the rank keeps excess nonempty.
+            let polls = Arc::new(AtomicUsize::new(0));
+            for _ in 0..=CAP {
+                let (polls, tx) = (polls.clone(), tx.clone());
+                spawn
+                    .spawn_detached(poll_fn(move |cx| {
+                        if polls.fetch_add(1, Relaxed) == CAP * BATCH {
+                            let _ = tx.send(false);
+                        }
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    }))
+                    .unwrap();
+            }
+            release.send(()).unwrap();
+            assert!(recv(&rx), "{policy:?}, requeue={requeue}");
+        }
+    }
+}
+
+#[test]
+fn ticket_exhaustion_does_not_strand_a_local_refill() {
+    for pool in test_pools(2) {
+        let spawn = pool.spawner();
+        let block = || {
+            let (started, ready) = mpsc::channel();
+            let (release, blocked) = mpsc::channel();
+            spawn
+                .spawn_detached(async move {
+                    started.send(()).unwrap();
+                    recv(&blocked);
+                })
+                .unwrap();
+            (ready, release)
+        };
+        let (peer, release_peer) = block();
+        recv(&peer);
+        let (owner, start) = block();
+        recv(&owner);
+        // The owner refills both packets together. Keep its peer busy
+        // so the marker remains local while the first packet runs.
+        let (refilled, resume) = block();
+        let (tx, rx) = mpsc::channel();
+        let marker = tx.clone();
+        spawn
+            .spawn_detached(async move { marker.send(true).unwrap() })
+            .unwrap();
+        start.send(()).unwrap();
+        recv(&refilled);
+        pool.shared.exhausted.store(true, Relaxed);
+        for _ in 0..2 * BATCH {
+            let tx = tx.clone();
+            spawn
+                .spawn_detached(async move {
+                    let _ = tx.send(false);
+                })
+                .unwrap();
+        }
+        resume.send(()).unwrap();
+        let progressed = (0..=BATCH).any(|_| recv(&rx));
+        release_peer.send(()).unwrap();
+        assert!(progressed);
     }
 }
 
