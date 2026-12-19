@@ -431,9 +431,14 @@ fn direct_long_backlog_rotates_past_resident_capacity() {
             let tx = tx.clone();
             drop(
                 s.spawn_long(async move {
+                    // Test rotation at equal cost. A host deschedule during
+                    // one poll can otherwise put that task milliseconds
+                    // ahead of hundreds of sub-microsecond EEVDF peers.
+                    task::POLL_SERVICE_NS.set(Some(500));
                     yield_now().await;
                     tx.send(id).unwrap();
                     loop {
+                        task::POLL_SERVICE_NS.set(Some(500));
                         yield_now().await;
                     }
                 })
