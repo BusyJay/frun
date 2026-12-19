@@ -60,7 +60,8 @@ impl Budget {
     }
 }
 
-/// When an immediately runnable Fresh or Short task gives up its turn.
+/// Turn budget for a runnable task. The worker snapshot also uses this
+/// type for Long, whose turn can be limited to a single poll.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShortTurn {
     /// Cumulative poll time since this dispatch, checked after each poll.
@@ -157,13 +158,43 @@ impl TwoClassConfig {
     }
 }
 
+/// Long scheduling state for the selected policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LongScheduling {
+    /// Per-task service before checking for replacement.
+    Residency(Duration),
+    /// Service across all Long tasks on each worker, in worker index order.
+    Rotation(Box<[WorkerTuning]>),
+}
+
+/// Worker-local estimates at the most recent service or Long pressure
+/// sample. Parking restores the idle values. Depths exclude the running job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkerTuning {
+    /// Local Fresh queue plus this worker's share of global intake.
+    pub fresh_depth: usize,
+    /// Waiting residents, an outstanding offer and a share of the FIFO.
+    pub short_depth: usize,
+    /// Smoothed global Long FIFO depth per worker.
+    pub long_pressure: usize,
+    /// Current Long service between exchange attempts.
+    pub long_period: Duration,
+    /// Estimated Fresh turn at the sampled depth.
+    pub fresh_turn: ShortTurn,
+    /// Estimated Short turn including the sampled competition cap.
+    pub short_turn: ShortTurn,
+    /// Next Long turn budget. Its first poll can further limit repolls.
+    pub long_turn: ShortTurn,
+}
+
 /// Worker batches may still be outstanding. Counts are cumulative per pool.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct TuningSnapshot {
     /// Learned threshold before the transient three-class pressure cap.
     pub short_allowance: Duration,
-    pub long_request: Duration,
-    pub long_residency: Duration,
+    /// Default deadline increment for the ranked class or classes.
+    pub rank_request: Duration,
+    pub long: LongScheduling,
     pub completions: u64,
     pub demotions: u64,
     pub recalibrations: u64,
@@ -471,6 +502,7 @@ pub(super) struct Tuner {
     allowance: AtomicCell<u64>,
     config: TwoClassConfig,
     state: Mutex<Controller>,
+    pub(super) workers: Vec<crossbeam_utils::CachePadded<Mutex<WorkerTuning>>>,
 }
 
 impl Tuner {
@@ -479,6 +511,7 @@ impl Tuner {
             config,
             allowance: AtomicCell::new(config.short_allowance.initial()),
             state: Mutex::new(Controller::new(config, Instant::now())),
+            workers: Vec::new(),
         }
     }
 
@@ -501,11 +534,16 @@ impl Tuner {
     }
 
     pub fn snapshot(&self) -> TuningSnapshot {
+        let rotation = (!self.workers.is_empty()).then(|| {
+            LongScheduling::Rotation(self.workers.iter().map(|w| *w.lock().unwrap()).collect())
+        });
         let c = self.state.lock().unwrap();
         TuningSnapshot {
             short_allowance: Duration::from_nanos(c.settings.allowance),
-            long_request: Duration::from_nanos(c.settings.request),
-            long_residency: Duration::from_nanos(c.settings.residency),
+            rank_request: Duration::from_nanos(c.settings.request),
+            long: rotation.unwrap_or_else(|| {
+                LongScheduling::Residency(Duration::from_nanos(c.settings.residency))
+            }),
             completions: c.completions,
             demotions: c.demotions,
             recalibrations: c.recalibrations,

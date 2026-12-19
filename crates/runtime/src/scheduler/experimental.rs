@@ -19,7 +19,7 @@ mod split;
 mod task;
 mod tuning;
 pub use split::{ExchangeConfig, FairShortConfig, ShortAdmission, ShortOrder, ThreeClassTuning};
-pub use tuning::{Budget, ShortTurn, TuningSnapshot, TwoClassConfig};
+pub use tuning::{Budget, LongScheduling, ShortTurn, TuningSnapshot, TwoClassConfig, WorkerTuning};
 
 use super::{
     queue::{Full, GlobalQueue, LocalQueue, Steal, Stealer},
@@ -283,7 +283,17 @@ impl Executor {
     }
 
     /// Latest aggregated estimates. Ordinary policies return None.
-    /// With fair Short, `long_request` reports the Short deadline increment.
+    /// Exchange pools report independent worker samples in index order.
+    ///
+    /// ```
+    /// use frun_runtime::experimental::{Executor, LongScheduling};
+    /// let pool = Executor::adaptive(2).unwrap();
+    /// let LongScheduling::Rotation(workers) = pool.tuning().unwrap().long else {
+    ///     unreachable!()
+    /// };
+    /// assert_eq!(workers.len(), 2);
+    /// assert_eq!(workers[0].long_period, std::time::Duration::from_millis(8));
+    /// ```
     pub fn tuning(&self) -> Option<TuningSnapshot> {
         self.shared.short.as_ref().map(|s| s.tuner.snapshot())
     }
@@ -314,7 +324,7 @@ impl Executor {
             }
             let mut queues = split::Continuations::new(order, tuning);
             if let Some(config) = exchange {
-                queues.exchange = Some(config);
+                queues.enable_exchange(short, config, workers);
                 for _ in 0..workers {
                     let (owner, peer) = LocalQueue::new(2).unwrap();
                     longs.push(owner);

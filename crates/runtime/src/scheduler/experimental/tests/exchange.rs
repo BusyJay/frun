@@ -1,5 +1,89 @@
 use super::*;
 
+#[test]
+fn tuning_distinguishes_residency_from_worker_rotation() {
+    let single = Executor::fair_short(1, FairShortConfig::default()).unwrap();
+    assert_eq!(
+        single.tuning().unwrap().long,
+        LongScheduling::Residency(Duration::from_millis(100))
+    );
+    let rotating = pool(2, 4, false);
+    let LongScheduling::Rotation(workers) = rotating.tuning().unwrap().long else {
+        panic!("missing exchange samples")
+    };
+    assert_eq!(workers.len(), 2);
+    for worker in workers {
+        assert_eq!(worker.long_period, Duration::from_nanos(1));
+        assert_eq!(worker.short_turn, ShortTurn::Polls(1));
+        assert_eq!(worker.long_turn, ShortTurn::Polls(1));
+    }
+}
+
+#[test]
+fn adaptive_tuning_tracks_long_pressure_and_resets_at_idle() {
+    let pool = Executor::adaptive(1).unwrap();
+    let read = || {
+        let LongScheduling::Rotation(workers) = pool.tuning().unwrap().long else {
+            panic!("missing worker sample")
+        };
+        workers[0]
+    };
+    let idle = read();
+    assert_eq!(idle.long_period, Duration::from_millis(8));
+    assert_eq!(idle.long_pressure, 0);
+    assert_eq!(
+        idle.fresh_turn,
+        ShortTurn::Service(Duration::from_micros(1250))
+    );
+    assert_eq!(
+        idle.short_turn,
+        ShortTurn::Service(Duration::from_micros(500))
+    );
+    assert_eq!(idle.long_turn, ShortTurn::Polls(1));
+
+    let spawn = pool.spawner();
+    let (tx, rx) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    drop(
+        spawn
+            .spawn_long(async move {
+                tx.send(()).unwrap();
+                recv(&blocked);
+                task::POLL_SERVICE_NS.set(Some(500));
+            })
+            .unwrap(),
+    );
+    recv(&rx);
+    let (arrived, running) = mpsc::channel();
+    let (finish, gate) = mpsc::channel();
+    drop(
+        spawn
+            .spawn_long(async move {
+                arrived.send(()).unwrap();
+                recv(&gate);
+            })
+            .unwrap(),
+    );
+    for _ in 0..15 {
+        drop(spawn.spawn_long(async {}).unwrap());
+    }
+    release.send(()).unwrap();
+    recv(&running);
+    let busy = read();
+    finish.send(()).unwrap();
+    assert_eq!(busy.long_pressure, 16);
+    assert_eq!(busy.long_period, Duration::from_micros(1600));
+    assert_eq!(
+        busy.long_turn,
+        ShortTurn::Service(Duration::from_micros(125))
+    );
+    let until = Instant::now() + WAIT;
+    while read() != idle {
+        assert!(Instant::now() < until);
+        thread::yield_now();
+    }
+}
+
 pub(super) fn pool(n: usize, capacity: usize, demote: bool) -> Executor {
     configured(n, capacity, demote, false)
 }

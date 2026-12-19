@@ -304,6 +304,21 @@ turn's mean poll cost. After each subsequent Long turn, use seven
 eighths of the old estimate and one eighth of the new mean. Parking
 resets the estimate, pressure samples, poll window and period.
 
+### Observing the controller
+
+`Executor::tuning()` reports the learned Short allowance before the
+per-poll pressure cap. Distinguish per-task Long residency from
+worker-local rotation with `LongScheduling`. Exchange pools return
+one snapshot per worker, in worker index order. Report the current
+Long period and smoothed FIFO depth, the Fresh and Short waiting
+estimates and the turn budgets implied by that sample. A Long turn
+with a sample due allows only one poll. A later first yield may see
+different queues, and poll cost further limits Long repolls.
+
+Publish at worker service sample boundaries and on Long pressure
+updates. Reset to idle estimates when parking. Each worker reports
+independently. The observations need not describe a single instant.
+
 ### Ownership and notification
 
 Require `F: Future + Send + 'static` for every submission and
