@@ -242,4 +242,6 @@ fn peer_claims_waiting_long_from_busy_owner() {
     }
     release.send(()).unwrap();
     assert_eq!(recv(&rx).1, peer);
+    // Keep the receiver alive until all in-flight reports finish.
+    drop(pool);
 }
