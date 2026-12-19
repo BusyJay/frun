@@ -6,7 +6,7 @@ use std::{
     hint::black_box,
     pin::Pin,
     sync::atomic::{
-        AtomicU64,
+        AtomicUsize,
         Ordering::{Acquire, Release},
     },
     task::{Context, Poll, Waker},
@@ -15,7 +15,7 @@ use std::{
 };
 
 const TASKS: usize = 400_000;
-static DONE: [AtomicU64; TASKS] = [const { AtomicU64::new(0) }; TASKS];
+static DONE: [AtomicUsize; TASKS] = [const { AtomicUsize::new(0) }; TASKS];
 
 #[derive(Clone, Copy)]
 enum Case {
@@ -44,7 +44,7 @@ impl Case {
             let value = id as u64 + 1;
             let mut join = match self {
                 Self::Detached | Self::DropJoin => {
-                    let task = async move { slot.store(value, Release) };
+                    let task = async move { slot.store(id + 1, Release) };
                     if matches!(self, Self::Detached) {
                         handle.spawn_detached(task).unwrap();
                     } else {
@@ -111,8 +111,8 @@ impl Case {
                     wait();
                 }
                 let value = slot.load(Acquire);
-                assert_eq!(value, id as u64 + 1);
-                sum += value;
+                assert_eq!(value, id + 1);
+                sum += value as u64;
             }
         }
         for mut join in joins {
