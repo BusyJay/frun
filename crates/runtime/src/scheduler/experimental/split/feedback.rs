@@ -232,7 +232,10 @@ mod tests {
         for target in [3_999, 4_000, 8_000] {
             while depth < target {
                 let task = Runnable::new(Work::Detached(Box::pin(async {})));
-                shared.queue.push(Packet::Fresh(task, Duration::ZERO));
+                shared
+                    .queue
+                    .tickets
+                    .push(Packet::Fresh(task, Duration::ZERO));
                 depth += 1;
             }
             assert_eq!(
@@ -242,6 +245,25 @@ mod tests {
             );
         }
         assert_eq!(Feedback::limit(&fifo, &three, 0, true, 500_000, false), 499);
+        for _ in 0..depth {
+            assert!(shared.queue.pop().is_some());
+        }
+        for _ in 0..4_000 {
+            let task = Runnable::new(Work::Detached(Box::pin(async {})));
+            shared
+                .queue
+                .push_overflow(Packet::Fresh(task, Duration::ZERO));
+        }
+        for _ in 0..64 {
+            let task = Runnable::new(Work::Detached(Box::pin(async {})));
+            three.queue.push_overflow(Packet::Timed(task, 1, 1, 0));
+        }
+        let demand = Demand::sample(&fifo, &three, 0);
+        assert_eq!((demand.fresh, demand.short), (4_000, 64));
+        assert_eq!(
+            Feedback::limit(&fifo, &three, 0, true, 500_000, true),
+            1_000
+        );
     }
 
     #[test]
