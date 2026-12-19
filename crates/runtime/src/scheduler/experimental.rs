@@ -238,13 +238,7 @@ impl Executor {
         policy: ExchangePolicy,
     ) -> io::Result<Self> {
         if let Some(limit) = lag_limit {
-            let (min, initial, max) = limit.bounds();
-            if min > initial || initial > max || max.as_nanos() > u128::from(u64::MAX) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "invalid lag limit bounds",
-                ));
-            }
+            limit.lag_bounds()?;
         }
         exchange.validate()?;
         Self::build(
@@ -443,9 +437,25 @@ impl Shared {
         self.parking.signal();
     }
 
+    // Split policies publish all Long work to injector zero.
+    fn long_backlog(&self) -> usize {
+        let queued = self.global[0].backlog();
+        if self.exhausted.load(Relaxed) {
+            queued.saturating_add(self.excess.lock().unwrap().len())
+        } else {
+            queued
+        }
+    }
+
     fn excess(&self) -> Option<Packet> {
         if self.exhausted.load(Relaxed) {
-            self.excess.lock().unwrap().pop_front()
+            // Exhaustion redirects new publications, including requeues,
+            // to excess. Drain the finite injector backlog first so a
+            // steady stream of self-wakes cannot strand older packets.
+            self.global
+                .iter()
+                .find_map(GlobalQueue::pop)
+                .or_else(|| self.excess.lock().unwrap().pop_front())
         } else {
             None
         }
@@ -636,11 +646,15 @@ impl<'a> Worker<'a> {
     }
 
     fn search(&mut self) -> Steal<Packet> {
-        if let Some(item) = self.pool.excess() {
-            Steal::Success(item)
-        } else if let Some(staged) = &mut self.staged {
-            Self::refill(self.pool, staged).map_or(Steal::Empty, Steal::Success)
+        // Finish an existing refill before accepting overflow work.
+        // Overflow can stay nonempty even when every poll completes.
+        if let Some(staged) = &mut self.staged {
+            Self::refill(self.pool, staged)
+                .or_else(|| self.pool.excess())
+                .map_or(Steal::Empty, Steal::Success)
         } else if let Some(item) = self.public.pop_local() {
+            Steal::Success(item)
+        } else if let Some(item) = self.pool.excess() {
             Steal::Success(item)
         } else {
             // A refill or a steal starts a new public batch.

@@ -138,7 +138,9 @@ impl Fair {
         self.resident = Some(item);
     }
 
-    // Expose at most one admitted job before polling another task. The
+    // In fair mode worker.public is reserved for Short offers. Fresh
+    // refills and local spawns use Fifo::owner, and the ordinary worker
+    // loop never runs on these workers. Expose at most one task. The
     // owner restores the exact old keys on a miss. A thief imports the
     // relative keys at its own mean. Only a successful pop owns the item.
     pub(super) fn offer(&mut self, worker: &mut Worker<'_>) {
@@ -197,10 +199,9 @@ impl Fair {
 
     pub(super) fn limit(&self, fifo: &Fifo<'_>, ranked: usize, ns: i128) -> i128 {
         let slot = fifo.owner.borrow();
-        let local = &slot.as_ref().unwrap().queue;
-        let waiting = ranked
-            + usize::from(self.offered_at.is_some())
-            + (local.capacity() - local.spare_capacity());
+        // The intake deque never holds the offer in worker.public.
+        let intake = &slot.as_ref().unwrap().queue;
+        let waiting = self.waiting(ranked) + (intake.capacity() - intake.spare_capacity());
         let mut global = fifo.shared.queue.backlog();
         if self.source == Source::Deferred {
             global = global.saturating_add(fifo.shared.returns.as_ref().unwrap().backlog());
@@ -208,7 +209,7 @@ impl Fair {
         scaled(ns, waiting, global, fifo.shared.peers.len())
     }
 
-    fn take_deferred(&mut self, queue: &GlobalQueue<Packet>) -> Option<Ready> {
+    fn take_deferred(&mut self, queue: &Lane) -> Option<Ready> {
         let item = queue.pop()?;
         self.source = Source::Deferred;
         Some(item.unpack())
@@ -279,8 +280,7 @@ impl Fair {
             || (!full_search
                 && !fifo.turns.is_multiple_of(BATCH)
                 && worker.private.as_ref().unwrap().len() == 0
-                && three.queue.backlog() == 0
-                && !three.overflow.full.load(Acquire));
+                && three.queue.backlog() == 0);
         let mut miss = Steal::Empty;
         for fresh in [fresh_first, !fresh_first] {
             let result = if fresh {
@@ -381,6 +381,81 @@ fn scaled(ns: i128, local: usize, global: usize, workers: usize) -> i128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_offer_is_independent_of_the_intake_deque() {
+        let pool = Executor::new(2, Policy::Local).unwrap();
+        let (local, peer) = LocalQueue::new(CAP).unwrap();
+        let mut worker = Worker {
+            sources: Sources {
+                home: 0,
+                searches: 0,
+            },
+            pool: &pool.shared,
+            public: WorkerQueues::new(local, &pool.shared.global[0], &[], 0),
+            private: Some(Rank::new(false)),
+            staged: None,
+            id: 0,
+            step: 0,
+            peer: 0,
+            revealed: false,
+            offered: false,
+        };
+        let (mut locals, shared) = lanes(Some(TwoClassConfig::default()), 2);
+        let owner = RefCell::new(Some(Local {
+            pool: 0,
+            queue: locals.pop().unwrap().unwrap(),
+            foreground: false,
+        }));
+        let mut fifo = Fifo {
+            shared: shared.as_ref().unwrap(),
+            owner: &owner,
+            id: 0,
+            seed: 13,
+            turns: 0,
+            revealed: false,
+        };
+        let mut fair = Fair::new(2, 8000, ShortAdmission::default());
+        let packet = |ns| {
+            Packet::Fresh(
+                Runnable::new(Work::Detached(Box::pin(async {}))),
+                Duration::from_nanos(ns),
+            )
+        };
+        for stolen in [false, true] {
+            worker.private.as_mut().unwrap().admit(packet(1).unpack());
+            fair.offer(&mut worker);
+            fair.offer(&mut worker);
+            assert_eq!(worker.public.public_slots(), 1);
+            assert_eq!(fair.limit(&fifo, 0, 600), 300);
+            assert!(
+                owner
+                    .borrow_mut()
+                    .as_mut()
+                    .unwrap()
+                    .queue
+                    .try_push(packet(2))
+                    .is_ok()
+            );
+            assert_eq!(fair.limit(&fifo, 0, 600), 200);
+            if stolen {
+                assert!(matches!(peer.steal(), Steal::Success(_)));
+            }
+            fair.reclaim(&mut worker);
+            let restored = worker
+                .private
+                .as_mut()
+                .unwrap()
+                .take()
+                .map(|e| e.time.slice);
+            assert_eq!(restored, (!stolen).then_some(1));
+            assert_eq!(worker.public.public_slots(), 0);
+            let Steal::Success(intake) = fifo.next(false) else {
+                panic!()
+            };
+            assert_eq!(intake.time.slice, 2);
+        }
+    }
 
     #[test]
     fn adaptive_limit_tracks_contenders_and_recovers() {
