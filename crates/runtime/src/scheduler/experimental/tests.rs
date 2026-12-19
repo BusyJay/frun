@@ -176,8 +176,17 @@ fn foreign_wake_after_parking_and_ticket_exhaustion() {
 }
 
 #[test]
+fn zero_workers_is_invalid_input() {
+    for policy in [Policy::Local, Policy::Fifo, Policy::Eevdf] {
+        assert!(matches!(
+            Executor::new(0, policy),
+            Err(err) if err.kind() == io::ErrorKind::InvalidInput
+        ));
+    }
+}
+
+#[test]
 fn join_yield_and_panic_do_not_lose_the_worker() {
-    assert!(Executor::new(0, Policy::Local).is_err());
     for pool in test_pools(1) {
         let spawn = pool.spawner();
         let (tx, rx) = mpsc::channel();
