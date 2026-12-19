@@ -230,22 +230,33 @@ if competing and not variable:
 period = max(16 µs, 8 ms / divisor)
 ```
 
-For consecutive Long polls, use the period, accumulated Long service
-and sample countdown at dispatch. Subtract service with saturation
-at zero so an exhausted budget cannot wrap. At the first self-wake,
-compute both bounds for the entire turn, including the first poll.
+Resolve rotation before the next dispatch. If accumulated Long service
+reaches or exceeds the period, end the current turn immediately,
+reset the counter and check for exchange once as described above.
+Do not grant another poll on the expired period. A new dispatch
+therefore starts with `accumulated < period`.
+
+At dispatch, snapshot the rotation budget using saturating subtraction,
+`remaining = period.saturating_sub(accumulated)`. A zero remainder
+requires the rotation check before polling. With positive remaining
+service, run the first poll. A zero sample countdown permits only
+that poll, then the worker samples pressure at turn end.
+
+For a self-wake with a positive countdown, apply the following limits
+to the entire turn. Use the values at dispatch and include the first
+poll in both `turn_service` and `polls` before deciding to repoll.
 
 ```text
-remaining = period.saturating_sub(accumulated)
-time_limit = max(1 ns, min(period / 4, 125 µs, remaining, countdown))
+time_limit = min(period / 4, 125 µs, remaining, countdown)
 cost = clamp(estimate, ceil(first_poll / 2), first_poll + first_poll / 4)
 poll_limit = clamp(ceil(time_limit / cost), 1, 16)
+repoll = turn_service < time_limit and polls < poll_limit
 ```
 
-With no estimate, use the first poll's charge as the cost. Stop as
-soon as total service reaches the time limit or the poll count reaches
-the count limit. A poll can overshoot the time limit. A zero countdown
-allows just one poll. Initialize the estimate with the first Long
+For example, if 10 µs remain and the first poll costs 10 µs or more,
+the turn ends after that poll even if the task wakes itself. A poll
+can overshoot the time limit. With no estimate, use the first poll's
+charge as the cost. Initialize the estimate with the first Long
 turn's mean poll cost. After each subsequent Long turn, use seven
 eighths of the old estimate and one eighth of the new mean. Parking
 resets the estimate, pressure samples, poll window and period.
