@@ -12,6 +12,7 @@ fn test_pools(n: usize) -> impl Iterator<Item = Executor> {
     [Policy::Local, Policy::Fifo, Policy::Eevdf]
         .into_iter()
         .map(move |policy| Executor::new(n, policy).unwrap())
+        .chain(std::iter::once_with(move || Executor::adaptive(n).unwrap()))
         .chain([1, 50_000_000].into_iter().map(move |ns| {
             Executor::two_class(
                 n,
@@ -48,6 +49,16 @@ fn test_pools(n: usize) -> impl Iterator<Item = Executor> {
             )
             .unwrap()
         }))
+        .chain(
+            [false, true]
+                .into_iter()
+                .map(move |demote| exchange::pool(n, 4, demote)),
+        )
+        .chain(
+            [false, true]
+                .into_iter()
+                .map(move |demote| exchange::clock_pool(n, 4, demote)),
+        )
         .chain(std::iter::once_with(move || {
             Executor::three_class_with_short_wait(
                 n,
@@ -59,6 +70,11 @@ fn test_pools(n: usize) -> impl Iterator<Item = Executor> {
             )
             .unwrap()
         }))
+        .chain(
+            three::ORDERS
+                .into_iter()
+                .map(move |order| three::pool(n, order)),
+        )
 }
 
 fn recv<T>(rx: &Receiver<T>) -> T {
@@ -224,6 +240,10 @@ fn foreign_wake_after_parking_and_ticket_exhaustion() {
 
 #[test]
 fn zero_workers_is_invalid_input() {
+    assert!(matches!(
+        Executor::adaptive(0),
+        Err(err) if err.kind() == io::ErrorKind::InvalidInput
+    ));
     for policy in [Policy::Local, Policy::Fifo, Policy::Eevdf] {
         assert!(matches!(
             Executor::new(0, policy),
@@ -441,18 +461,7 @@ fn ticket_exhaustion_does_not_strand_a_local_refill() {
 }
 
 fn check_adaptive_fresh_turn(depth: usize, ns: i128, budget: i128) {
-    let pool = Executor::exchanging(
-        1,
-        FairShortConfig::default(),
-        ThreeClassTuning::ALL,
-        ExchangeConfig {
-            short_interval: Duration::from_nanos(1),
-            ..ExchangeConfig::default()
-        },
-        Some(Budget::Fixed(Duration::from_micros(250))),
-        split::ExchangePolicy::Adaptive,
-    )
-    .unwrap();
+    let pool = Executor::adaptive(1).unwrap();
     let s = pool.spawner();
     let (tx, rx) = mpsc::channel();
     pool.spawner()
@@ -1134,5 +1143,7 @@ fn every_waiting_id_can_replace_a_resident() {
 }
 
 mod admission;
+mod exchange;
 mod fair;
 mod placement;
+mod three;

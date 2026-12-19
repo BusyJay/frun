@@ -8,6 +8,36 @@ tasks and blocking threads across executors.
 cargo add frun --git https://github.com/BusyJay/frun
 ```
 
+## Experimental executor
+
+Enable the `experimental` feature and start a work-stealing pool with
+[`Executor::adaptive`](rfcs/0006-three-class-executor.md). It runs standard
+Rust futures. A new job gets a Fresh turn, then competes in Short until
+it consumes its current allowance. Long jobs rotate more frequently as
+their queue grows.
+
+```rust
+use frun::runtime::experimental::{Executor, yield_now};
+
+let pool = Executor::adaptive(4).unwrap();
+let (tx, rx) = std::sync::mpsc::channel();
+let tasks = pool.spawner();
+let answer = tasks.spawn(async {
+    yield_now().await;
+    42
+}).unwrap();
+tasks.spawn_detached(async move {
+    tx.send(answer.await.unwrap()).unwrap();
+}).unwrap();
+assert_eq!(rx.recv().unwrap(), 42);
+```
+
+Keep the executor alive until the work is done. Dropping a join handle
+detaches its task. Use `spawn_detached` when no result is needed to skip
+the result allocation. A poll runs to completion, so split long CPU work
+into chunks and yield between them. Blocking a worker reduces the pool's
+capacity.
+
 ## Waiting for a change
 
 A producer sets the flag before waking waiters. Each waiter checks the

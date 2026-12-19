@@ -36,3 +36,8 @@ libc = "0.2"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(frun_loom)", "cfg(frun_queue_narrow)", "cfg(frun_el0)"] }
+
+[[bench]]
+name = "executor"
+harness = false
+required-features = ["experimental"]

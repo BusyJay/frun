@@ -1,8 +1,8 @@
 //! Experimental work-stealing executor. See RFC 0006.
 //!
 //! ```
-//! use frun_runtime::experimental::{Executor, Policy, yield_now};
-//! let pool = Executor::new(2, Policy::Eevdf).unwrap();
+//! use frun_runtime::experimental::{Executor, yield_now};
+//! let pool = Executor::adaptive(2).unwrap();
 //! let (tx, rx) = std::sync::mpsc::channel();
 //! let join = pool.spawner().spawn(async { yield_now().await; 42 }).unwrap();
 //! pool.spawner().spawn_detached(async move {
@@ -229,6 +229,27 @@ pub struct Executor {
 }
 
 impl Executor {
+    /// Start the adaptive Fresh, Short and Long scheduler.
+    ///
+    /// New tasks get a first turn before competing with continuations.
+    /// The pool adjusts turn lengths, Short eligibility and Long
+    /// rotation from the service observed on its own workers.
+    /// A zero worker count is invalid.
+    pub fn adaptive(workers: usize) -> io::Result<Self> {
+        Self::exchanging(
+            workers,
+            FairShortConfig::default(),
+            ThreeClassTuning::ALL,
+            ExchangeConfig {
+                // Short can exchange the current task after every turn.
+                short_interval: Duration::from_nanos(1),
+                ..ExchangeConfig::default()
+            },
+            Some(Budget::Fixed(Duration::from_micros(250))),
+            ExchangePolicy::Adaptive,
+        )
+    }
+
     fn exchanging(
         workers: usize,
         config: FairShortConfig,

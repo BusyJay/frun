@@ -39,7 +39,8 @@ a peer runs first. A poll cannot be preempted. Dropping a join leaves
 the job running. A panic or cancellation resolves a retained join with
 `JoinError`. Dropping the pool closes admission, wakes sleepers and
 cancels unfinished work. Dropping it on a worker avoids joining the
-worker or blocking on a sibling.
+worker or blocking on a sibling. The [README example](../README.md)
+shows how to submit and observe work.
 
 A spawner may outlive its pool. All spawn methods consume the future.
 If the spawner cannot acquire a live submitter or observes a closed
@@ -353,7 +354,7 @@ ticket space returns the packet for overflow handling.
 
 Run `cargo test -p frun-runtime --features experimental` and
 `cargo bench -p frun-runtime --features experimental --bench executor`.
-The fixed-work benchmark reports
+The [fixed-work benchmark](../crates/runtime/benches/executor.rs) reports
 submission and completion time from the same start. Check each case
 independently. Detached cases end when all stores are observed. Joined
 cases read each handle. The yield and self-wake cases count the initial
