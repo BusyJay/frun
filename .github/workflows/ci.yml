@@ -79,5 +79,7 @@ jobs:
       - run: cargo +stable test --workspace
       - run: cargo +stable test --workspace --release
       - run: cargo +stable test -p frun-runtime --features experimental
+      - name: Exercise the adaptive executor benchmark
+        run: cargo +stable bench -p frun-runtime --features experimental --bench executor -- --test
       - name: Smoke-test workspace benchmarks
         run: cargo +stable bench --workspace -- --test
