@@ -281,12 +281,12 @@ struct Milestones([u64; 64]);
 
 impl Milestones {
     fn sample(&mut self, reached: [u64; 64], completed: u64, need: u64) -> u64 {
-        let previous = std::mem::replace(&mut self.0, reached);
-        let starts = reached[0].saturating_sub(previous[0]);
+        let starts = reached[0].saturating_sub(self.0[0]);
         let population = starts.max(completed);
         if population < need {
             return 0;
         }
+        let previous = std::mem::replace(&mut self.0, reached);
         // A threshold exceeded by more than 5% contradicts a lower
         // completion p95. Crossings from older cohorts can only veto a
         // decrease or raise the estimate, never force it down.
@@ -308,7 +308,9 @@ struct Controller {
     recalibrations: u64,
     reached: [u64; 64],
     history: Histogram,
+    previous_p95: u64,
     recent: Histogram,
+    window: Histogram,
     samples: u64,
     poll: Histogram,
     polls: u64,
@@ -333,7 +335,9 @@ impl Controller {
             recalibrations: 0,
             reached: [0; 64],
             history: Histogram::default(),
+            previous_p95: 0,
             recent: Histogram::default(),
+            window: Histogram::default(),
             samples: 0,
             poll: Histogram::default(),
             polls: 0,
@@ -356,6 +360,7 @@ impl Controller {
                 guard.0 = self.reached;
             }
             self.recent = Histogram::default();
+            self.window = Histogram::default();
             self.poll = Histogram::default();
             self.samples = 0;
             self.polls = 0;
@@ -370,7 +375,7 @@ impl Controller {
             *count = count.saturating_add(n as u64);
         }
         if data.completed > 0 {
-            self.recent.merge(&data.lifetime, 1.);
+            self.window.merge(&data.lifetime, 1.);
         }
         self.samples = self.samples.saturating_add(data.completed);
         if data.long_count > 0 {
@@ -420,29 +425,36 @@ impl Controller {
         }
         self.adjusted = now;
         let decay = (-age.as_secs_f64() / c.half_life.as_secs_f64()).exp2();
-        let recent = self.recent.percentile(0.95);
-        let old = self.history.percentile(0.95);
-        let jump = recent >= old.saturating_mul(4) || old >= recent.saturating_mul(4);
-        let reset = cold || (jump && self.samples >= need);
-        self.history
-            .merge(&self.recent, if reset { 0. } else { decay });
-        if self.samples >= need {
-            let p = self.history.percentile(0.95);
-            let target = p.saturating_add(p / 4);
-            s.allowance = if floor > p {
-                // A sample dominated by fast completions cannot justify
-                // reducing grants for the tasks that are still queued.
-                s.allowance
-            } else if reset {
-                if matches!(c.short_allowance, Budget::Auto { .. }) {
-                    self.recalibrations = self.recalibrations.saturating_add(1);
-                }
-                c.short_allowance.limit(target)
-            } else {
-                c.short_allowance.step(s.allowance, target)
-            };
-            s.calibrated = true;
+        // Decay each window once. Keep the new cohort separate until it
+        // can be compared with the estimate before the first sparse window.
+        self.recent.merge(&self.window, decay);
+        self.history.merge(&self.window, decay);
+        self.window = Histogram::default();
+        if self.samples < need {
+            return;
         }
+        let recent = self.recent.percentile(0.95);
+        let old = self.previous_p95;
+        let reset = cold || recent >= old.saturating_mul(4) || old >= recent.saturating_mul(4);
+        if reset {
+            self.history = self.recent.clone();
+        }
+        let p = self.history.percentile(0.95);
+        self.previous_p95 = p;
+        let target = p.saturating_add(p / 4);
+        s.allowance = if floor > p {
+            // A sample dominated by fast completions cannot justify
+            // reducing grants for the tasks that are still queued.
+            s.allowance
+        } else if reset {
+            if matches!(c.short_allowance, Budget::Auto { .. }) {
+                self.recalibrations = self.recalibrations.saturating_add(1);
+            }
+            c.short_allowance.limit(target)
+        } else {
+            c.short_allowance.step(s.allowance, target)
+        };
+        s.calibrated = true;
         self.samples = 0;
         self.recent = Histogram::default();
     }
@@ -626,6 +638,39 @@ mod tests {
         );
         assert_eq!(ctl.settings.allowance, 1_638_400);
         assert_eq!(ctl.recalibrations, 1);
+    }
+
+    #[test]
+    fn sparse_windows_accumulate_after_calibration() {
+        let c = TwoClassConfig::default();
+        let start = Instant::now();
+        let mut ctl = Controller::new(c, start);
+        ctl.update(c, &batch(10_000, 256), start, 0, 4);
+        ctl.update(c, &batch(1_000_000, 200), start + c.adjustment, 0, 4);
+        assert_eq!(ctl.settings.allowance, 12_800);
+        ctl.update(c, &batch(1_000_000, 56), start + c.adjustment * 2, 0, 4);
+        assert_eq!(ctl.settings.allowance, 1_310_720);
+        assert_eq!(ctl.recalibrations, 2);
+        ctl.update(c, &batch(10_000, 255), start + c.adjustment * 3, 0, 4);
+        ctl.update(c, &batch(10_000, 1), start + c.half_life * 8, 0, 4);
+        assert_eq!(ctl.settings.allowance, 1_310_720);
+        assert_eq!(ctl.samples, 1);
+    }
+
+    #[test]
+    fn sparse_milestones_guard_the_whole_sample() {
+        let c = TwoClassConfig::default();
+        let now = Instant::now();
+        let mut ctl = Controller::new(c, now);
+        ctl.guard = Some(Box::new(Milestones([0; 64])));
+        ctl.update(c, &batch(1_000_000, 256), now, 0, 4);
+        let mut first = batch(10_000, 200);
+        for _ in 0..20 {
+            first.record(0, 500_000, 500_000, true, false, false);
+        }
+        ctl.update(c, &first, now + c.adjustment, 0, 4);
+        ctl.update(c, &batch(10_000, 56), now + c.adjustment * 2, 0, 4);
+        assert_eq!(ctl.settings.allowance, 1_310_720);
     }
 
     #[test]
