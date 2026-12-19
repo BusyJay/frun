@@ -1,7 +1,7 @@
 //! Owner-only ready index. Times are signed nanoseconds so a transfer
 //! can represent credit relative to another worker's virtual clock.
 use super::Budget;
-use std::time::Duration;
+use std::{io, time::Duration};
 
 pub(super) const CAP: usize = 128;
 const CROSSOVER: usize = 16;
@@ -359,24 +359,25 @@ impl<T> Rank<T> {
         }
     }
 
-    pub fn enable_clock(&mut self, budget: Budget) {
+    pub fn enable_clock(&mut self, budget: Budget) -> io::Result<()> {
         debug_assert_eq!(self.len(), 0);
-        let (min, initial, max) = budget.bounds();
+        let (min, initial, max) = budget.lag_bounds()?;
         self.clock = Some(ServiceClock {
             unserved: 0,
             protect_imports: false,
             offered_unserved: false,
-            lag_limit: initial.as_nanos() as u64,
+            lag_limit: initial,
             adaptive: (min != max).then(|| {
                 Box::new(LagWindow {
                     total: 0,
                     polls: 0,
-                    min: min.as_nanos() as u64,
-                    max: max.as_nanos() as u64,
+                    min,
+                    max,
                 })
             }),
             fraction: 0,
         });
+        Ok(())
     }
 
     pub fn protect_imports(&mut self) {
@@ -748,7 +749,8 @@ mod tests {
     #[test]
     fn max_vruntime_compares_before_import_and_keeps_absolute_residents() {
         let mut r = Rank::new(false);
-        r.enable_clock(Budget::Fixed(Duration::from_nanos(50)));
+        r.enable_clock(Budget::Fixed(Duration::from_nanos(50)))
+            .unwrap();
         r.base = 100;
         r.insert(entry(1, 115, 4));
         r.insert(entry(2, 115, 9));
@@ -772,7 +774,8 @@ mod tests {
     #[test]
     fn max_vruntime_can_evict_imports_without_a_poll() {
         let mut r = Rank::new(false);
-        r.enable_clock(Budget::Fixed(Duration::from_nanos(25)));
+        r.enable_clock(Budget::Fixed(Duration::from_nanos(25)))
+            .unwrap();
         r.base = 100;
         r.admit(entry(0, -25, 10));
         r.admit(entry(1, 25, 10));
@@ -792,7 +795,8 @@ mod tests {
         // Replay the unprotected example above. A new visit to the rank
         // needs another poll even when the task just left this worker.
         let mut r = Rank::new(false);
-        r.enable_clock(Budget::Fixed(Duration::from_nanos(25)));
+        r.enable_clock(Budget::Fixed(Duration::from_nanos(25)))
+            .unwrap();
         r.protect_imports();
         r.base = 100;
         r.admit(entry(0, -25, 10));
@@ -814,7 +818,8 @@ mod tests {
     #[test]
     fn served_max_skips_unserved_maximum_and_can_evict_a_polled_import() {
         let mut r = Rank::new(false);
-        r.enable_clock(Budget::Fixed(Duration::from_nanos(100)));
+        r.enable_clock(Budget::Fixed(Duration::from_nanos(100)))
+            .unwrap();
         r.protect_imports();
         r.admit(entry(0, 0, 10));
         r.admit(entry(1, 90, 10));
@@ -835,7 +840,8 @@ mod tests {
     fn served_max_preserves_offer_status_across_slot_reuse() {
         for served in [false, true] {
             let mut r = Rank::new(false);
-            r.enable_clock(Budget::Fixed(Duration::from_nanos(100)));
+            r.enable_clock(Budget::Fixed(Duration::from_nanos(100)))
+                .unwrap();
             r.protect_imports();
             if served {
                 r.insert(entry(0, 90, 10));
@@ -857,7 +863,8 @@ mod tests {
     fn served_max_fills_stolen_slot_and_protects_the_highest_slot() {
         for capacity in [1, 2, CAP] {
             let mut r = Rank::new(false);
-            r.enable_clock(Budget::Fixed(Duration::from_nanos(100)));
+            r.enable_clock(Budget::Fixed(Duration::from_nanos(100)))
+                .unwrap();
             r.protect_imports();
             if capacity > 1 {
                 for id in 1..capacity {
@@ -882,7 +889,7 @@ mod tests {
     fn max_vruntime_prefers_current_on_ties_even_at_capacity_one() {
         for capacity in [1, 4, CAP] {
             let mut r = Rank::new(false);
-            r.enable_clock(Budget::Fixed(Duration::ZERO));
+            r.enable_clock(Budget::Fixed(Duration::ZERO)).unwrap();
             r.base = 20;
             for i in 1..capacity {
                 r.insert(entry(i, 12, 5));
@@ -902,7 +909,8 @@ mod tests {
     fn max_vruntime_reconciles_an_offered_candidate_or_fills_a_stolen_slot() {
         for stolen in [false, true] {
             let mut r = Rank::new(false);
-            r.enable_clock(Budget::Fixed(Duration::from_nanos(1)));
+            r.enable_clock(Budget::Fixed(Duration::from_nanos(1)))
+                .unwrap();
             r.base = 50;
             r.insert(entry(1, 65, 9));
             let mut offer = r.export().unwrap();
@@ -926,7 +934,8 @@ mod tests {
     #[test]
     fn service_clock_retains_progress_after_replacement() {
         let mut r = Rank::new(false);
-        r.enable_clock(Budget::Fixed(Duration::from_nanos(0)));
+        r.enable_clock(Budget::Fixed(Duration::from_nanos(0)))
+            .unwrap();
         for id in 0..3 {
             r.insert(entry(id, i128::from(id == 2), 8));
         }
@@ -946,7 +955,8 @@ mod tests {
         for direct in [false, true] {
             for lag in [0, 10] {
                 let mut r = Rank::new(false);
-                r.enable_clock(Budget::Fixed(Duration::from_nanos(50)));
+                r.enable_clock(Budget::Fixed(Duration::from_nanos(50)))
+                    .unwrap();
                 // Split one nanosecond between two residents, then empty
                 // the rank without losing the half-nanosecond remainder.
                 r.insert(entry(0, 0, 8));
@@ -980,7 +990,8 @@ mod tests {
     #[test]
     fn service_clock_restores_offer_order_across_slot_reuse() {
         let mut r = Rank::new(false);
-        r.enable_clock(Budget::Fixed(Duration::from_nanos(50)));
+        r.enable_clock(Budget::Fixed(Duration::from_nanos(50)))
+            .unwrap();
         r.insert(entry(0, 0, 12));
         for id in 1..=3 {
             r.insert(entry(id, 0, 8));
@@ -1004,7 +1015,8 @@ mod tests {
     #[test]
     fn service_clock_offer_outlives_its_predecessor() {
         let mut r = Rank::new(false);
-        r.enable_clock(Budget::Fixed(Duration::from_nanos(50)));
+        r.enable_clock(Budget::Fixed(Duration::from_nanos(50)))
+            .unwrap();
         r.insert(entry(0, 0, 12));
         r.insert(entry(1, 0, 8));
         let offer = r.export().unwrap();
@@ -1019,7 +1031,8 @@ mod tests {
     #[test]
     fn service_clock_breaks_ties_by_runtime_then_rank_order_before_jumping() {
         let mut r = Rank::new(false);
-        r.enable_clock(Budget::Fixed(Duration::from_nanos(50)));
+        r.enable_clock(Budget::Fixed(Duration::from_nanos(50)))
+            .unwrap();
         r.base = 100;
         r.admit(entry(0, 0, 1));
         r.admit(entry(1, 0, 10));
@@ -1047,7 +1060,8 @@ mod tests {
     fn direct_import_clips_lag_and_renews_only_at_the_remaining_deadline() {
         for lag in [-250_001, -250_000, 0, 250_000, 250_001] {
             let mut r = Rank::<usize>::new(false);
-            r.enable_clock(Budget::Fixed(Duration::from_micros(250)));
+            r.enable_clock(Budget::Fixed(Duration::from_micros(250)))
+                .unwrap();
             r.base = 1_000_000;
             let mut time = Service::new(Duration::from_micros(8));
             time.charge(3_000);
@@ -1067,7 +1081,8 @@ mod tests {
     #[test]
     fn service_clock_clips_imports_and_preserves_remaining_deadlines() {
         let mut r = Rank::new(false);
-        r.enable_clock(Budget::Fixed(Duration::from_nanos(5)));
+        r.enable_clock(Budget::Fixed(Duration::from_nanos(5)))
+            .unwrap();
         r.base = 100;
         r.admit(entry(0, 80, 7));
         r.admit(entry(1, -20, 20));
@@ -1088,13 +1103,45 @@ mod tests {
     }
 
     #[test]
+    fn invalid_lag_budgets_leave_the_clock_unchanged() {
+        let ns = Duration::from_nanos;
+        let over = ns(u64::MAX) + ns(1);
+        let auto = |min, initial, max| Budget::Auto { min, initial, max };
+        let mut r = Rank::<usize>::new(false);
+        for invalid in [
+            Budget::Fixed(over),
+            Budget::Fixed(Duration::MAX),
+            auto(ns(1), ns(2), over),
+            auto(ns(3), ns(2), ns(1)),
+            auto(ns(1), ns(0), ns(2)),
+            auto(ns(1), ns(3), ns(2)),
+        ] {
+            assert_eq!(
+                r.enable_clock(invalid).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert!(r.clock.is_none());
+        }
+
+        for initial in [ns(0), ns(u64::MAX)] {
+            r.enable_clock(auto(ns(0), initial, ns(u64::MAX))).unwrap();
+            assert!(r.enable_clock(Budget::Fixed(over)).is_err());
+            assert_eq!(
+                u128::from(r.clock.as_ref().unwrap().lag_limit),
+                initial.as_nanos()
+            );
+        }
+    }
+
+    #[test]
     fn learned_lag_only_changes_new_imports_after_complete_windows() {
         let mut r = Rank::new(false);
         r.enable_clock(Budget::Auto {
             initial: Duration::from_nanos(100),
             min: Duration::from_nanos(20),
             max: Duration::from_nanos(200),
-        });
+        })
+        .unwrap();
         r.admit(entry(1, -500, 7));
         let mut time = entry(0, 0, 7).time;
         // Alternate samples with mean 60, then saturate each bound.
@@ -1120,7 +1167,7 @@ mod tests {
     #[test]
     fn fixed_lag_ignores_poll_costs() {
         let mut r = Rank::<usize>::new(false);
-        r.enable_clock(Budget::Fixed(Duration::ZERO));
+        r.enable_clock(Budget::Fixed(Duration::ZERO)).unwrap();
         let mut time = entry(0, 0, 7).time;
         for _ in 0..64 {
             time.charge(1000);
@@ -1134,7 +1181,8 @@ mod tests {
     #[test]
     fn fractions_survive_repolls_and_unclaimed_offers() {
         let mut r = Rank::new(false);
-        r.enable_clock(Budget::Fixed(Duration::from_nanos(8)));
+        r.enable_clock(Budget::Fixed(Duration::from_nanos(8)))
+            .unwrap();
         for i in 0..4 {
             r.admit(entry(i, 0, 8));
         }
@@ -1155,7 +1203,8 @@ mod tests {
     #[test]
     fn service_clock_uses_exact_eligibility_for_full_sets() {
         let mut r = Rank::new(false);
-        r.enable_clock(Budget::Fixed(Duration::from_nanos(u64::MAX)));
+        r.enable_clock(Budget::Fixed(Duration::from_nanos(u64::MAX)))
+            .unwrap();
         for i in 0..CAP {
             r.insert(entry(i, 2_000_000 - i as i128, 100));
         }
