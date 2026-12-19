@@ -222,9 +222,21 @@ struct ServiceClock {
     unserved: u128,
     protect_imports: bool,
     offered_unserved: bool,
+    offered_prev: u8,
     lag_limit: u64,
     fraction: u32,
     adaptive: Option<Box<LagWindow>>,
+}
+
+impl ServiceClock {
+    fn jump_to(&mut self, base: &mut i128, v: i128) {
+        // A jump lands on an exact runtime. An already eligible task
+        // must leave the fractional part of the current clock intact.
+        if v > *base {
+            *base = v;
+            self.fraction = 0;
+        }
+    }
 }
 
 // Only adaptive ranks allocate a window. A Duration spans
@@ -331,6 +343,7 @@ impl<T> Rank<T> {
             unserved: 0,
             protect_imports: false,
             offered_unserved: false,
+            offered_prev: CAP as u8,
             lag_limit: initial.as_nanos() as u64,
             adaptive: (min != max).then(|| {
                 Box::new(LagWindow {
@@ -363,8 +376,8 @@ impl<T> Rank<T> {
     pub fn start_single(&mut self, time: &mut Service) {
         debug_assert_eq!(self.len(), 0);
         self.import(time);
-        if self.clock.is_some() {
-            self.base = self.base.max(time.v);
+        if let Some(clock) = &mut self.clock {
+            clock.jump_to(&mut self.base, time.v);
         }
     }
 
@@ -508,8 +521,9 @@ impl<T> Rank<T> {
                 // At most one outstanding offer per clock rank.
                 // Only its owner can restore it. A thief polls directly.
                 clock.offered_unserved = clock.unserved & (1 << id) != 0;
+                clock.offered_prev = self.order.prev[id];
             } else {
-                self.base = next.0;
+                clock.jump_to(&mut self.base, next.0);
             }
             id
         } else {
@@ -550,6 +564,13 @@ impl<T> Rank<T> {
 
     fn remove(&mut self, id: usize) -> Option<Entry<T>> {
         let slot = self.slots[id].take().unwrap();
+        // Keep the insertion point valid if its predecessor leaves
+        // before the offer returns and another task reuses that slot.
+        if let Some(clock) = &mut self.clock
+            && clock.offered_prev as usize == id
+        {
+            clock.offered_prev = self.order.prev[id];
+        }
         self.order.remove(id);
         self.len -= 1;
         self.occupied &= !(1 << id);
@@ -609,16 +630,21 @@ impl<T> Rank<T> {
         Some(entry)
     }
 
-    // An unclaimed offer removed the FIFO head. A normal insertion
-    // would silently send it behind jobs that never received service.
+    // An unclaimed offer received no service. Restore its position
+    // even if a requeued task took its slot in the meantime.
     pub fn restore_offer(&mut self, entry: Entry<T>) {
         let unserved = self.clock.as_ref().is_some_and(|p| p.offered_unserved);
         self.insert_with_status(entry, unserved);
-        if self.fifo && self.len > 1 {
-            let id = self.order.prev[CAP] as usize;
+        let prev = match &self.clock {
+            Some(clock) => clock.offered_prev as usize,
+            None if self.fifo => CAP,
+            None => return,
+        };
+        let id = self.order.prev[CAP] as usize;
+        if self.order.prev[id] as usize != prev {
             self.order.remove(id);
-            self.order.link(id, self.order.next[CAP] as usize);
-            self.order.link(CAP, id);
+            self.order.link(id, self.order.next[prev] as usize);
+            self.order.link(prev, id);
         }
     }
 
@@ -887,6 +913,81 @@ mod tests {
             r.admit(entry(id + 3, -1000, 8));
             assert_eq!(r.reference(), expected);
         }
+    }
+
+    #[test]
+    fn service_clock_jump_discards_only_pre_jump_fractions() {
+        for direct in [false, true] {
+            for lag in [0, 10] {
+                let mut r = Rank::new(false);
+                r.enable_clock(Budget::Fixed(Duration::from_nanos(50)));
+                // Split one nanosecond between two residents, then empty
+                // the rank without losing the half-nanosecond remainder.
+                r.insert(entry(0, 0, 8));
+                assert_eq!(r.finish_poll(entry(1, 1, 8).time, 1, 0), 0);
+                r.take().unwrap();
+
+                let mut running = entry(2, lag, 10);
+                if direct {
+                    r.start_single(&mut running.time);
+                } else {
+                    r.admit(running);
+                    running = r.take().unwrap();
+                }
+                assert_eq!(r.reference(), lag);
+                r.insert(entry(3, lag + 1, 1));
+                running.time.charge(1);
+                r.finish_poll(running.time, 1, 0);
+                r.insert(entry(4, lag, 8));
+                // Only a dispatch without a jump can combine the halves
+                // and make the earlier deadline eligible.
+                let expected = if lag == 0 { 3 } else { 4 };
+                assert_eq!(
+                    r.take().unwrap().value,
+                    expected,
+                    "direct={direct} lag={lag}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn service_clock_restores_offer_order_across_slot_reuse() {
+        let mut r = Rank::new(false);
+        r.enable_clock(Budget::Fixed(Duration::from_nanos(50)));
+        r.insert(entry(0, 0, 12));
+        for id in 1..=3 {
+            r.insert(entry(id, 0, 8));
+        }
+        let offer = r.export().unwrap();
+        assert_eq!(offer.value, 1);
+        r.insert(entry(4, 0, 8));
+        r.restore_offer(offer);
+        assert_eq!(
+            r.order
+                .ids()
+                .map(|i| r.slots[i].as_ref().unwrap().value)
+                .collect::<Vec<_>>(),
+            [0, 1, 2, 3, 4]
+        );
+        for id in [1, 2, 3, 4, 0] {
+            assert_eq!(r.take().unwrap().value, id);
+        }
+    }
+
+    #[test]
+    fn service_clock_offer_outlives_its_predecessor() {
+        let mut r = Rank::new(false);
+        r.enable_clock(Budget::Fixed(Duration::from_nanos(50)));
+        r.insert(entry(0, 0, 12));
+        r.insert(entry(1, 0, 8));
+        let offer = r.export().unwrap();
+        assert_eq!(offer.value, 1);
+        assert_eq!(r.take().unwrap().value, 0);
+        r.insert(entry(2, 0, 8));
+        r.restore_offer(offer);
+        assert_eq!(r.take().unwrap().value, 1);
+        assert_eq!(r.take().unwrap().value, 2);
     }
 
     #[test]
