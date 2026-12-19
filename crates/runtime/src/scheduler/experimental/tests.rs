@@ -349,6 +349,51 @@ fn ticket_exhaustion_does_not_strand_older_submissions() {
 }
 
 #[test]
+fn ticket_exhaustion_does_not_strand_a_local_refill() {
+    for pool in test_pools(2) {
+        let spawn = pool.spawner();
+        let block = || {
+            let (started, ready) = mpsc::channel();
+            let (release, blocked) = mpsc::channel();
+            spawn
+                .spawn_detached(async move {
+                    started.send(()).unwrap();
+                    recv(&blocked);
+                })
+                .unwrap();
+            (ready, release)
+        };
+        let (peer, release_peer) = block();
+        recv(&peer);
+        let (owner, start) = block();
+        recv(&owner);
+        // The owner refills both packets together. Keep its peer busy
+        // so the marker remains local while the first packet runs.
+        let (refilled, resume) = block();
+        let (tx, rx) = mpsc::channel();
+        let marker = tx.clone();
+        spawn
+            .spawn_detached(async move { marker.send(true).unwrap() })
+            .unwrap();
+        start.send(()).unwrap();
+        recv(&refilled);
+        pool.shared.exhausted.store(true, Relaxed);
+        for _ in 0..2 * BATCH {
+            let tx = tx.clone();
+            spawn
+                .spawn_detached(async move {
+                    let _ = tx.send(false);
+                })
+                .unwrap();
+        }
+        resume.send(()).unwrap();
+        let progressed = (0..=BATCH).any(|_| recv(&rx));
+        release_peer.send(()).unwrap();
+        assert!(progressed);
+    }
+}
+
+#[test]
 fn hot_self_wake_does_not_block_new_arrivals() {
     let pool = Executor::new(1, Policy::Eevdf).unwrap();
     let spawn = pool.spawner();

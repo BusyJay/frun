@@ -507,11 +507,15 @@ impl<'a> Worker<'a> {
     }
 
     fn search(&mut self) -> Steal<Packet> {
-        if let Some(item) = self.pool.excess() {
-            Steal::Success(item)
-        } else if let Some(staged) = &mut self.staged {
-            Self::refill(self.pool, staged).map_or(Steal::Empty, Steal::Success)
+        // Finish an existing refill before accepting overflow work.
+        // Overflow can stay nonempty even when every poll completes.
+        if let Some(staged) = &mut self.staged {
+            Self::refill(self.pool, staged)
+                .or_else(|| self.pool.excess())
+                .map_or(Steal::Empty, Steal::Success)
         } else if let Some(item) = self.public.pop_local() {
+            Steal::Success(item)
+        } else if let Some(item) = self.pool.excess() {
             Steal::Success(item)
         } else {
             // A refill or a steal starts a new public batch.
