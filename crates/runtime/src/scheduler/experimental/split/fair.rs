@@ -208,7 +208,7 @@ impl Fair {
         scaled(ns, waiting, global, fifo.shared.peers.len())
     }
 
-    fn take_deferred(&mut self, queue: &GlobalQueue<Packet>) -> Option<Ready> {
+    fn take_deferred(&mut self, queue: &Lane) -> Option<Ready> {
         let item = queue.pop()?;
         self.source = Source::Deferred;
         Some(item.unpack())
@@ -279,8 +279,7 @@ impl Fair {
             || (!full_search
                 && !fifo.turns.is_multiple_of(BATCH)
                 && worker.private.as_ref().unwrap().len() == 0
-                && three.queue.backlog() == 0
-                && !three.overflow.full.load(Acquire));
+                && three.queue.backlog() == 0);
         let mut miss = Steal::Empty;
         for fresh in [fresh_first, !fresh_first] {
             let result = if fresh {

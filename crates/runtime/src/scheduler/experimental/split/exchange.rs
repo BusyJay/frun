@@ -351,12 +351,19 @@ impl Exchange {
         }
         let due = !fresh
             && self.period(short).due(service, || {
-                let queue = if short {
-                    &pool.short.as_ref().unwrap().three.as_ref().unwrap().queue
+                let waiting = if short {
+                    pool.short
+                        .as_ref()
+                        .unwrap()
+                        .three
+                        .as_ref()
+                        .unwrap()
+                        .queue
+                        .backlog()
                 } else {
-                    &pool.global[0]
+                    pool.long_backlog()
                 };
-                queue.backlog().div_ceil(pool.peers.len())
+                waiting.div_ceil(pool.peers.len())
             });
         if let Some(w) = &mut self.short_period.wait {
             w.record(

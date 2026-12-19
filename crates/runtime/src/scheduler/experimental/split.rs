@@ -71,8 +71,7 @@ pub(super) struct Continuations {
     pub(super) long_peers: Vec<Stealer<Packet>>,
     order: ShortOrder,
     tuning: ThreeClassTuning,
-    queue: GlobalQueue<Packet>,
-    overflow: Overflow,
+    queue: Lane,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -99,41 +98,75 @@ impl Continuations {
             tuning,
             exchange: None,
             long_peers: Vec::new(),
-            queue: GlobalQueue::with_block_size(256).unwrap(),
-            overflow: Overflow::default(),
+            queue: Lane::new(),
         }
     }
 
     fn pop(&self) -> Option<Ready> {
-        self.queue
-            .pop()
-            .or_else(|| self.overflow.pop())
-            .map(Packet::unpack)
+        self.queue.pop().map(Packet::unpack)
     }
 }
 
-#[derive(Default)]
-struct Overflow {
-    queue: Mutex<VecDeque<Packet>>,
-    full: AtomicBool,
+// Ticket exhaustion is permanent for one lane. Keep its overflow in
+// the same scheduling class, behind all remaining ticketed packets.
+struct Lane {
+    tickets: GlobalQueue<Packet>,
+    overflow: Mutex<VecDeque<Packet>>,
+    pending: AtomicUsize,
 }
 
-impl Overflow {
+impl Lane {
+    fn new() -> Self {
+        Self {
+            tickets: GlobalQueue::with_block_size(256).unwrap(),
+            overflow: Mutex::new(VecDeque::new()),
+            pending: AtomicUsize::new(0),
+        }
+    }
+
+    fn backlog(&self) -> usize {
+        self.tickets
+            .backlog()
+            .saturating_add(self.pending.load(Relaxed))
+    }
+
+    fn publish(&self, pool: &Shared, item: Packet) {
+        match self.tickets.try_push(item) {
+            Ok(()) => pool.parking.signal_after_ticket(),
+            Err(item) => {
+                self.push_overflow(item);
+                pool.parking.signal();
+            }
+        }
+    }
+
+    fn push_overflow(&self, item: Packet) {
+        let mut queue = self.overflow.lock().unwrap();
+        queue.push_back(item);
+        self.pending.store(queue.len(), Release);
+    }
+
+    fn pop_overflow(&self) -> Option<Packet> {
+        if self.pending.load(Acquire) == 0 {
+            return None;
+        }
+        let mut queue = self.overflow.lock().unwrap();
+        let item = queue.pop_front();
+        self.pending.store(queue.len(), Release);
+        item
+    }
+
     fn pop(&self) -> Option<Packet> {
-        self.full
-            .load(Acquire)
-            .then(|| self.queue.lock().unwrap().pop_front())
-            .flatten()
+        self.tickets.pop().or_else(|| self.pop_overflow())
     }
 }
 
 pub(super) struct Short {
     pub(super) three: Option<Continuations>,
-    queue: GlobalQueue<Packet>,
+    queue: Lane,
     turn: Turn,
-    returns: Option<GlobalQueue<Packet>>,
+    returns: Option<Lane>,
     peers: Vec<Stealer<Packet>>,
-    overflow: Overflow,
     pub(super) tuner: tuning::Tuner,
 }
 
@@ -153,13 +186,10 @@ pub(super) fn lanes(
     (
         locals,
         Some(Box::new(Short {
-            queue: GlobalQueue::with_block_size(256).unwrap(),
+            queue: Lane::new(),
             turn: Turn::new(config.short_turn),
-            returns: config
-                .separate_returns
-                .then(|| GlobalQueue::with_block_size(256).unwrap()),
+            returns: config.separate_returns.then(Lane::new),
             peers,
-            overflow: Overflow::default(),
             three: None,
             tuner: tuning::Tuner::new(config),
         })),
@@ -230,33 +260,16 @@ impl Short {
     }
 
     pub(super) fn put(&self, pool: &Shared, item: Packet) {
-        Self::publish(pool, &self.queue, &self.overflow, item);
+        self.queue.publish(pool, item);
     }
 
     fn rotate(&self, pool: &Shared, item: Packet) {
-        if let Some(three) = &self.three {
-            Self::publish(pool, &three.queue, &three.overflow, item);
+        let lane = if let Some(three) = &self.three {
+            &three.queue
         } else {
-            Self::publish(
-                pool,
-                self.returns.as_ref().unwrap_or(&self.queue),
-                &self.overflow,
-                item,
-            );
-        }
-    }
-
-    fn publish(pool: &Shared, queue: &GlobalQueue<Packet>, overflow: &Overflow, item: Packet) {
-        match queue.try_push(item) {
-            Ok(()) => {
-                pool.parking.signal_after_ticket();
-            }
-            Err(item) => {
-                overflow.queue.lock().unwrap().push_back(item);
-                overflow.full.store(true, Release);
-                pool.parking.signal();
-            }
-        }
+            self.returns.as_ref().unwrap_or(&self.queue)
+        };
+        lane.publish(pool, item);
     }
 }
 
@@ -298,14 +311,7 @@ impl Fifo<'_> {
 
     // With reserved admission, deferred work has its own service share.
     // It must never enter through either of the ordinary refill paths.
-    fn next_from(
-        &mut self,
-        full_search: bool,
-        returns: Option<&GlobalQueue<Packet>>,
-    ) -> Steal<Ready> {
-        if let Some(item) = self.shared.overflow.pop() {
-            return Steal::Success(unpack(item));
-        }
+    fn next_from(&mut self, full_search: bool, returns: Option<&Lane>) -> Steal<Ready> {
         let mut slot = self.owner.borrow_mut();
         let local = slot.as_mut().unwrap();
         // Check global arrivals even during a chain of local spawns.
@@ -318,7 +324,7 @@ impl Fifo<'_> {
         };
         let rotate =
             self.turns % (2 * BATCH) == 2 * BATCH - 2 && std::mem::take(&mut local.foreground);
-        let result = if let Some(item) = probe.and_then(GlobalQueue::pop) {
+        let result = if let Some(item) = probe.and_then(Lane::pop) {
             Steal::Success(item)
         } else if rotate && let Steal::Success(item) = self.shared.peers[self.id].steal() {
             Steal::Success(item)
@@ -330,8 +336,9 @@ impl Fifo<'_> {
             // time so a full return batch cannot delay the next arrival.
             let result = match local
                 .queue
-                .refill_from::<REFILL>(&self.shared.queue)
-                .or_else(|| returns.and_then(GlobalQueue::pop))
+                .refill_from::<REFILL>(&self.shared.queue.tickets)
+                .or_else(|| self.shared.queue.pop_overflow())
+                .or_else(|| returns.and_then(Lane::pop))
             {
                 Some(item) => Steal::Success(item),
                 None => search_peers(
@@ -443,6 +450,56 @@ fn classify(time: &mut rank::Service, allowance: i128, request: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fresh_overflow_keeps_fifo_order_and_counts_toward_pressure() {
+        let (mut locals, shared) = lanes(Some(TwoClassConfig::default()), 1);
+        let shared = shared.unwrap();
+        let owner = RefCell::new(Some(Local {
+            pool: 0,
+            queue: locals.pop().unwrap().unwrap(),
+            foreground: false,
+        }));
+        let mut fifo = Fifo {
+            shared: &shared,
+            owner: &owner,
+            id: 0,
+            seed: 13,
+            turns: 0,
+            revealed: false,
+        };
+        let packet = |ns| {
+            Packet::Fresh(
+                Runnable::new(Work::Detached(Box::pin(async {}))),
+                Duration::from_nanos(ns),
+            )
+        };
+        shared.queue.tickets.push(packet(1));
+        for _ in 0..REFILL {
+            shared.queue.push_overflow(packet(2));
+        }
+        let Steal::Success(first) = fifo.next(false) else {
+            panic!()
+        };
+        assert_eq!(first.time.slice, 1);
+        assert_eq!(fifo.turns, 1);
+        assert!(shared.backlogged(0));
+        assert!(!shared.backlogged(1));
+        for _ in 0..REFILL {
+            assert!(matches!(fifo.next(false), Steal::Success(_)));
+        }
+        assert_eq!(fifo.turns, REFILL + 1);
+        assert!(!shared.backlogged(0));
+        let returns = shared.returns.as_ref().unwrap();
+        returns.push_overflow(packet(3));
+        assert!(matches!(fifo.next_from(true, None), Steal::Empty));
+        let Steal::Success(deferred) = fifo.next(true) else {
+            panic!()
+        };
+        assert_eq!(deferred.time.slice, 3);
+        assert_eq!(returns.backlog(), 0);
+    }
+
     #[test]
     fn pressure_cap_tracks_the_shared_queue_and_respects_bounds() {
         let floor = 1_250_000;
@@ -485,7 +542,7 @@ mod tests {
             assert_eq!(shared.allowance(lifetime, 0), 5_000_000);
             for _ in 0..64 {
                 let task = Runnable::new(Work::Detached(Box::pin(async {})));
-                three.queue.push(Packet::Timed(task, 1, 1, 0));
+                three.queue.tickets.push(Packet::Timed(task, 1, 1, 0));
             }
             assert_eq!(shared.allowance(lifetime, 0), expected);
             assert_eq!(shared.tuner.snapshot().short_allowance, initial);
@@ -518,7 +575,7 @@ mod tests {
             ));
             for _ in 0..64 {
                 let task = Runnable::new(Work::Detached(Box::pin(async {})));
-                shared.queue.push(Packet::Timed(task, 1, 1, 0));
+                shared.queue.tickets.push(Packet::Timed(task, 1, 1, 0));
             }
             assert_eq!(shared.allowance(expected - 1, 500_000), 5_000_000);
             assert_eq!(shared.allowance(expected, 500_000), expected);
@@ -585,8 +642,14 @@ mod tests {
             revealed: false,
         };
         let task = || Runnable::new(Work::Detached(Box::pin(async {})));
-        shared.queue.push(Packet::Fresh(task(), Duration::ZERO));
-        shared.queue.push(Packet::Timed(task(), 1_000_000, 0, 0));
+        shared
+            .queue
+            .tickets
+            .push(Packet::Fresh(task(), Duration::ZERO));
+        shared
+            .queue
+            .tickets
+            .push(Packet::Timed(task(), 1_000_000, 0, 0));
         for service in [0, 1_000_000] {
             let Steal::Success(entry) = fifo.next(false) else {
                 panic!()
@@ -609,14 +672,17 @@ mod tests {
             let shared = shared.unwrap();
             let task = || Runnable::new(Work::Detached(Box::pin(async {})));
             for _ in 0..REFILL {
-                shared.queue.push(Packet::Fresh(task(), Duration::ZERO));
+                shared
+                    .queue
+                    .tickets
+                    .push(Packet::Fresh(task(), Duration::ZERO));
             }
             assert_eq!(shared.backlogged(0), separate_returns);
             assert!(!shared.backlogged(1));
             if let Some(returns) = &shared.returns {
                 drop(shared.queue.pop());
                 for _ in 0..REFILL {
-                    returns.push(Packet::Timed(task(), 1, 0, 0));
+                    returns.tickets.push(Packet::Timed(task(), 1, 0, 0));
                 }
                 assert!(!shared.backlogged(0));
                 assert!(shared.backlogged(1));
