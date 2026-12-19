@@ -99,14 +99,59 @@ A checked Linux x86-64 counter can accelerate measurement. Portable
 timing uses Instant. An AArch64 virtual counter requires explicit
 `frun_el0` opt-in on hosts supporting userspace counter access.
 
-### Feedback and rotation
+### Class selection and service shares
 
-Each worker selects between Short plus Fresh and Long by service debt.
-A second balance selects Fresh or Short. Charge the preferred side when
-it runs and serve the other when it is the only available work. Sample
-every 2 ms of worker service. Under pressure Fresh can receive twice
-Short's share. Heavy pending demand increases the cost charged to Long
-from four to nine. A quiet foreground can lower it to two.
+Each worker starts with two signed service debts at zero. The outer
+debt prefers Fresh and Short as a group when nonpositive and Long
+otherwise. Within the group, the inner debt prefers Fresh when
+nonpositive and Short otherwise. Try the other side on a miss.
+
+At turn end let `t` be the total charged poll time. Apply each balance
+independently using its preference at dispatch. Only charge a side
+when it was preferred, so using spare capacity earns no future debt.
+
+| Class served | Outer update if preferred | Inner update if preferred |
+| --- | --- | --- |
+| Fresh | Add `t` | Add `fresh_cost * t` |
+| Short | Add `t` | Subtract `short_cost * t` |
+| Long | Subtract `long_cost * t` | None |
+
+An empty Long search lets the worker try the group first for up to
+seven more successful group dispatches. A Long dispatch clears this
+deferral. With an empty Short rank, FIFO and overflow, a worker may
+try Fresh before probing Short peers unless its Fresh dispatch count
+is a multiple of eight. Ignore empty-queue hints every 64 searches
+and on the final search before parking. Search order never changes
+how debt is charged.
+
+Use these worker-local estimates at each sample and first yield.
+Count only waiting jobs. Exclude the running job and other workers'
+local queues. Count an outstanding Short offer once until the owner
+reconciles it, even if another worker has already claimed it.
+
+```text
+F = local_fresh + ceil(global_fresh / workers)
+S = queued_short_residents + outstanding_short_offer
+    + ceil(global_short / workers)
+```
+
+Start with costs `(fresh_cost, short_cost, long_cost) = (1, 1, 4)`.
+Close a sample at the first turn boundary with at least 2 ms of
+worker service. Let `N` count Fresh turns in this sample and estimate
+arrivals as `A = max(0, N + F - previous_F)`, with `previous_F` initially
+zero. Save `F` as `previous_F` and clear the sample counters after
+each update. Use the following costs for subsequent turns until the
+next sample. Keep both debts when costs change. Parking clears the
+sample, resets `previous_F` to zero and restores the initial costs.
+
+- Set Fresh and Short costs to `(1, 2)` if `F > 0` or if `N > 0` and
+  `5 * fresh_service * A >= 2 * total_service * N` in this sample.
+  Otherwise use `(2, 1)` if `S > 0` and `(1, 1)` if Short is also empty.
+- Set Long cost to nine if either depth is at least eight. Use two
+  if both depths are zero and the global Long FIFO has waiting work.
+  Otherwise use four.
+
+### Short allowance
 
 The learned Short allowance starts at 5 ms. Calibrate it after at
 least 256 completed tasks. Target the 95th percentile of cumulative
@@ -137,20 +182,8 @@ pending task to Long with fresh virtual keys.
 
 ### Short turn budget
 
-Use these worker-local estimates at each sample and first yield.
-Count only waiting jobs. Exclude the running job and other workers'
-local queues. Count an outstanding Short offer once until the owner
-reconciles it, even if another worker has already claimed it.
-
-```text
-F = local_fresh + ceil(global_fresh / workers)
-S = queued_short_residents + outstanding_short_offer
-    + ceil(global_short / workers)
-```
-
-Close a sample at the first turn boundary with at least 2 ms of
-worker service. If Fresh used at least one eighth of that service
-and `S >= 8`, cap subsequent Short turns at `max(12 µs, 1 ms / S)`
+If Fresh used at least one eighth of a sample's service and `S >= 8`
+at sample end, cap subsequent Short turns at `max(12 µs, 1 ms / S)`
 using the sampled depth. Clear the cap otherwise. At dispatch, start
 with the smaller of 500 µs and any sampled cap. Call this limit `C`.
 
@@ -177,12 +210,20 @@ service divided by the resident count. Count the running task and
 at most one outstanding stealable offer in both the divisor and the
 capacity. Account for the offer's origin on return.
 
+Give a new task virtual runtime `v = 0` and deadline `d = v + q`,
+where the request `q` defaults to 8 µs. Add each poll's service to
+`v`. When `v >= d`, renew once at `d = v + q`. Otherwise keep the
+outstanding deadline. A Fresh task entering Short starts with zero
+relative runtime and retains `d - v`. Demotion to Long starts a
+new request with relative keys `v = 0` and `d = q`.
+
 At dispatch, a resident is eligible if its virtual runtime `v <= V`.
 If none is eligible in a nonempty rank, advance `V` to the smallest
 resident `v` before selecting the earliest eligible virtual deadline.
-Break deadline ties by smaller `v`, then rank order. The default
-request is 8 µs. On import, clamp relative credit or debt to ±250 µs
-and shift runtime and deadline together onto the destination clock.
+Break deadline ties by smaller `v`, then rank order. For suspension
+or transfer out of a rank, subtract its `V` from both keys. On import,
+clamp relative runtime to ±250 µs and add the destination `V`.
+Reconstruct the deadline using the preserved difference `d - v`.
 Even a direct dispatch into an empty rank applies this rule and sets
 `V = max(V, v)` after import. Exporting an offer never advances `V`.
 
@@ -348,6 +389,11 @@ Cover the following invariants with focused tests.
   eligible resident. Check immediate dispatch and the clock jump.
   Test Long sampling at the 32nd poll, the twofold cost threshold
   and the end of the third competing sample.
+- With all classes runnable and fixed costs of `(1, 1, 4)`, check that
+  service approaches 40% Fresh, 40% Short and 20% Long. Repeat with
+  `(1, 2, 9)` for 60%, 30% and 10%. Check that fallback work leaves
+  the corresponding debt unchanged. Verify deadline renewal at
+  equality and preservation of the remaining request on transfer.
 
 Enable `experimental` for both concurrency checks. Run Loom with
 `RUSTFLAGS="--cfg frun_loom" cargo test -p frun-runtime --release --lib --features experimental`.
