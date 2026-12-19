@@ -321,7 +321,13 @@ impl Shared {
 
     fn excess(&self) -> Option<Packet> {
         if self.exhausted.load(Relaxed) {
-            self.excess.lock().unwrap().pop_front()
+            // Exhaustion redirects new publications, including requeues,
+            // to excess. Drain the finite injector backlog first so a
+            // steady stream of self-wakes cannot strand older packets.
+            self.global
+                .iter()
+                .find_map(GlobalQueue::pop)
+                .or_else(|| self.excess.lock().unwrap().pop_front())
         } else {
             None
         }

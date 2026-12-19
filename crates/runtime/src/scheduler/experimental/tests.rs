@@ -304,6 +304,51 @@ fn staged_ties_preserve_order_and_leave_room_for_a_periodic_probe() {
 }
 
 #[test]
+fn ticket_exhaustion_does_not_strand_older_submissions() {
+    for policy in [Policy::Fifo, Policy::Eevdf] {
+        for requeue in [false, true] {
+            let pool = Executor::new(1, policy).unwrap();
+            let spawn = pool.spawner();
+            let (started, ready) = mpsc::channel();
+            let (release, blocked) = mpsc::channel();
+            spawn
+                .spawn_detached(async move {
+                    started.send(()).unwrap();
+                    recv(&blocked);
+                    // Exercise both an empty worker and a busy rank.
+                    if requeue {
+                        yield_now().await;
+                    }
+                })
+                .unwrap();
+            recv(&ready);
+            let (tx, rx) = mpsc::channel();
+            let marker = tx.clone();
+            spawn
+                .spawn_detached(async move { marker.send(true).unwrap() })
+                .unwrap();
+            pool.shared.exhausted.store(true, Relaxed);
+            // One more task than fits in the rank keeps excess nonempty.
+            let polls = Arc::new(AtomicUsize::new(0));
+            for _ in 0..=CAP {
+                let (polls, tx) = (polls.clone(), tx.clone());
+                spawn
+                    .spawn_detached(poll_fn(move |cx| {
+                        if polls.fetch_add(1, Relaxed) == CAP * BATCH {
+                            let _ = tx.send(false);
+                        }
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    }))
+                    .unwrap();
+            }
+            release.send(()).unwrap();
+            assert!(recv(&rx), "{policy:?}, requeue={requeue}");
+        }
+    }
+}
+
+#[test]
 fn hot_self_wake_does_not_block_new_arrivals() {
     let pool = Executor::new(1, Policy::Eevdf).unwrap();
     let spawn = pool.spawner();
