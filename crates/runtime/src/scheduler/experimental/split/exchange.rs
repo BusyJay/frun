@@ -417,6 +417,9 @@ impl Exchange {
     }
 
     fn reclaim(&mut self) {
+        // Only offer() publishes into this deque. Each Long peer follows
+        // the same one-offer rule, so a successful batch steal returns
+        // its only packet directly and cannot leave a staged suffix.
         if let Some(origin) = self.origin.take()
             && let Some(packet) = self.queue.pop()
         {
@@ -494,6 +497,31 @@ impl Exchange {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stealing_a_long_offer_leaves_no_staged_packet_to_reclaim() {
+        let (src, peer) = LocalQueue::new(2).unwrap();
+        let (mut dst, _) = LocalQueue::new(2).unwrap();
+        let mut x = Exchange::new(ExchangeConfig::default(), true, src, 0, 1000);
+        for ns in [1, 2] {
+            let task = Runnable::new(Work::Detached(Box::pin(async {})));
+            x.long
+                .admit(Packet::Fresh(task, Duration::from_nanos(ns)).unpack());
+        }
+        assert!(x.offer());
+        assert!(!x.offer());
+        let Steal::Success(packet) = search_peers(&mut dst, &[peer], &mut 13, |_| true) else {
+            panic!()
+        };
+        assert_eq!(packet.unpack().time.slice, 1);
+        assert!(dst.pop().is_none());
+        x.reclaim();
+        assert_eq!(x.offers(), 0);
+        assert!(x.offer());
+        x.reclaim();
+        assert_eq!(x.long.take().unwrap().time.slice, 2);
+        assert_eq!(x.long.len(), 0);
+    }
 
     #[test]
     fn long_exchange_requires_a_full_rank_after_reconciling_the_offer() {
