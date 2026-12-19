@@ -286,14 +286,19 @@ impl Milestones {
         if population < need {
             return 0;
         }
-        let previous = std::mem::replace(&mut self.0, reached);
         // A threshold exceeded by more than 5% contradicts a lower
         // completion p95. Crossings from older cohorts can only veto a
         // decrease or raise the estimate, never force it down.
-        (0..64)
+        let floor = (0..64)
             .rev()
-            .find(|&i| reached[i].saturating_sub(previous[i]) > population / 20)
-            .map_or(0, |i| 1u64 << i)
+            .find(|&i| reached[i].saturating_sub(self.0[i]) > population / 20)
+            .map_or(0, |i| 1u64 << i);
+        // Starts alone may raise the floor, but only a completed sample
+        // consumes the milestones that guard its lifetime estimate.
+        if completed >= need {
+            self.0 = reached;
+        }
+        floor
     }
 }
 
@@ -687,16 +692,18 @@ mod tests {
     fn sparse_milestones_guard_the_whole_sample() {
         let c = TwoClassConfig::default();
         let now = Instant::now();
-        let mut ctl = Controller::new(c, now);
-        ctl.guard = Some(Box::new(Milestones([0; 64])));
-        ctl.update(c, &batch(1_000_000, 256), now, 0, 4);
-        let mut first = batch(10_000, 200);
-        for _ in 0..20 {
-            first.record(0, 500_000, 500_000, true, false, false);
+        for unfinished in [20, 55, 56, 256] {
+            let mut ctl = Controller::new(c, now);
+            ctl.guard = Some(Box::new(Milestones([0; 64])));
+            ctl.update(c, &batch(1_000_000, 256), now, 0, 4);
+            let mut first = batch(10_000, 200);
+            for _ in 0..unfinished {
+                first.record(0, 500_000, 500_000, true, false, false);
+            }
+            ctl.update(c, &first, now + c.adjustment, 0, 4);
+            ctl.update(c, &batch(10_000, 56), now + c.adjustment * 2, 0, 4);
+            assert_eq!(ctl.settings.allowance, 1_310_720, "unfinished={unfinished}");
         }
-        ctl.update(c, &first, now + c.adjustment, 0, 4);
-        ctl.update(c, &batch(10_000, 56), now + c.adjustment * 2, 0, 4);
-        assert_eq!(ctl.settings.allowance, 1_310_720);
     }
 
     #[test]
