@@ -768,12 +768,10 @@ fn drive<const FAIR: bool>(
         }
         if stay_short && FAIR && fair.ranked() {
             if due
-                && fair.waiting(rank.len()) + 1 >= capacity
+                && fair.full_for_exchange(rank, &mut worker.public)
                 && let Some(next) = shared.three.as_ref().unwrap().pop()
             {
                 if evict_max {
-                    fair.reclaim(&mut worker);
-                    let rank = worker.private.as_mut().unwrap();
                     if let Some(outgoing) = rank.replace_max(item, next, capacity) {
                         shared.rotate(pool, outgoing.into());
                     }
