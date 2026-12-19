@@ -566,7 +566,7 @@ impl<'a> Meter<'a> {
             c,
             &self.local,
             self.last,
-            pool.global[0].backlog(),
+            pool.long_backlog(),
             pool.peers.len(),
         );
         // Serialize publication with the update so a delayed worker cannot
@@ -592,6 +592,32 @@ mod tests {
             x.record(0, ns, ns, true, true, false);
         }
         x
+    }
+
+    #[test]
+    fn long_backlog_includes_work_published_after_exhaustion() {
+        use super::super::{Executor, Policy};
+        use std::sync::mpsc;
+
+        let pool = Executor::new(1, Policy::Local).unwrap();
+        let spawn = pool.spawner();
+        let (started, ready) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        spawn
+            .spawn_detached(async move {
+                started.send(()).unwrap();
+                blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+            })
+            .unwrap();
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        spawn.spawn_detached(async {}).unwrap();
+        pool.shared
+            .exhausted
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        spawn.spawn_detached(async {}).unwrap();
+        let depth = pool.shared.long_backlog();
+        release.send(()).unwrap();
+        assert_eq!(depth, 2);
     }
 
     #[test]

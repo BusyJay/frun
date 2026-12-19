@@ -336,6 +336,16 @@ impl Shared {
         self.parking.signal();
     }
 
+    // Split policies publish all Long work to injector zero.
+    fn long_backlog(&self) -> usize {
+        let queued = self.global[0].backlog();
+        if self.exhausted.load(Relaxed) {
+            queued.saturating_add(self.excess.lock().unwrap().len())
+        } else {
+            queued
+        }
+    }
+
     fn excess(&self) -> Option<Packet> {
         if self.exhausted.load(Relaxed) {
             // Exhaustion redirects new publications, including requeues,
