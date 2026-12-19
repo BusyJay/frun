@@ -38,7 +38,7 @@ impl Default for ThreeClassTuning {
 }
 
 #[derive(Default, Clone, Copy)]
-struct Demand {
+pub(super) struct Demand {
     fresh: usize,
     short: usize,
 }
@@ -62,6 +62,15 @@ impl Demand {
             limit.max(1_250_000)
         } else {
             limit.min((180_000 / self.fresh as i128).max(1_000))
+        }
+    }
+
+    fn budget(self, fresh: bool, cap: i128, adaptive: bool) -> i128 {
+        if fresh && adaptive {
+            // The generic queue discount can fall below the Fresh floor.
+            self.fresh_limit(cap)
+        } else {
+            self.limit(fresh, cap).max(1)
         }
     }
 
@@ -120,13 +129,7 @@ impl Feedback {
         cap: i128,
         adaptive: bool,
     ) -> i128 {
-        let demand = Demand::sample(fifo, three, ranked);
-        if fresh && adaptive {
-            // The generic queue discount can fall below the Fresh floor.
-            demand.fresh_limit(cap)
-        } else {
-            demand.limit(fresh, cap).max(1)
-        }
+        Demand::sample(fifo, three, ranked).budget(fresh, cap, adaptive)
     }
 
     pub fn record(&mut self, fresh: bool, service: i128) -> bool {
@@ -138,8 +141,68 @@ impl Feedback {
         self.total >= 2_000_000
     }
 
-    pub fn sample(&mut self, fifo: &Fifo<'_>, three: &Continuations, ranked: usize, long: usize) {
-        self.update(Demand::sample(fifo, three, ranked), long);
+    // Sampling needs queue estimates and a coherent copy for diagnostics.
+    // Keep both the queue reads and publication off the common turn path.
+    #[cold]
+    pub(super) fn sample(
+        &mut self,
+        fifo: &Fifo<'_>,
+        three: &Continuations,
+        fair: &fair::Fair,
+        ranked: usize,
+        pool: &Shared,
+        service_due: bool,
+    ) {
+        let demand = Demand::sample(fifo, three, fair.waiting(ranked));
+        if service_due {
+            if three.tuning.adaptive_shares {
+                self.update(demand, pool.long_backlog());
+            } else {
+                *self = Self::default();
+            }
+        }
+        if let Some(exchange) = &fair.exchange {
+            let report = self.snapshot(demand, fifo.shared.turn, three, Some(exchange));
+            *fifo.shared.tuner.workers[fifo.id].lock().unwrap() = report;
+        }
+    }
+
+    #[cold]
+    pub(super) fn snapshot(
+        &self,
+        demand: Demand,
+        turn: Turn,
+        three: &Continuations,
+        exchange: Option<&exchange::Exchange>,
+    ) -> WorkerTuning {
+        let settings = three.exchange.unwrap();
+        let adaptive = settings.policy == ExchangePolicy::Adaptive;
+        let estimate = |fresh: bool| {
+            if turn.ns == i128::MAX {
+                return ShortTurn::Polls(turn.polls as usize);
+            }
+            let mut cap = turn.ns;
+            if three.tuning.adaptive_turn {
+                if !fresh && let Some(limit) = self.short_limit {
+                    cap = cap.min(limit);
+                }
+                cap = demand.budget(fresh, cap, adaptive);
+            }
+            ShortTurn::Service(Duration::from_nanos(cap as u64))
+        };
+        let (long_pressure, long_period, long_turn) = exchange.map_or(
+            (0, settings.config.long_interval, ShortTurn::Polls(1)),
+            |x| x.snapshot(adaptive),
+        );
+        WorkerTuning {
+            fresh_depth: demand.fresh,
+            short_depth: demand.short,
+            long_pressure,
+            long_period,
+            fresh_turn: estimate(true),
+            short_turn: estimate(false),
+            long_turn,
+        }
     }
 
     fn update(&mut self, demand: Demand, long: usize) {
@@ -191,6 +254,35 @@ impl Feedback {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_includes_both_queue_discounts_and_the_short_cap() {
+        let mut three = Continuations::new(ShortOrder::LocalEevdf, ThreeClassTuning::ALL);
+        three.exchange = Some(ExchangeSettings {
+            config: ExchangeConfig::default(),
+            lag_limit: None,
+            policy: ExchangePolicy::Adaptive,
+        });
+        let mut feedback = Feedback::default();
+        let demand = Demand {
+            fresh: 200,
+            short: 32,
+        };
+        assert!(feedback.record(true, 2_000_000));
+        feedback.update(demand, 0);
+        let turn = Turn::new(ShortTurn::Service(Duration::from_micros(500)));
+        let sample = feedback.snapshot(demand, turn, &three, None);
+        assert_eq!((sample.fresh_depth, sample.short_depth), (200, 32));
+        assert_eq!(
+            sample.fresh_turn,
+            ShortTurn::Service(Duration::from_micros(1))
+        );
+        // The competition cap is 1 ms / 32. Four batches divide it by five.
+        assert_eq!(
+            sample.short_turn,
+            ShortTurn::Service(Duration::from_nanos(6250))
+        );
+    }
 
     #[test]
     fn fresh_budget_scales_with_unstarted_work() {

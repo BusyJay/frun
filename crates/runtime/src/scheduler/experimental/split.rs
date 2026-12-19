@@ -6,8 +6,8 @@ mod feedback;
 use super::super::worker::search_peers;
 use super::*;
 pub use fair::{FairShortConfig, ShortAdmission};
-use feedback::Feedback;
 pub use feedback::ThreeClassTuning;
+use feedback::{Demand, Feedback};
 use std::cell::RefCell;
 
 pub(super) enum End {
@@ -92,6 +92,19 @@ pub(super) struct ExchangeSettings {
 }
 
 impl Continuations {
+    pub(super) fn enable_exchange(
+        &mut self,
+        short: &mut Short,
+        config: ExchangeSettings,
+        workers: usize,
+    ) {
+        self.exchange = Some(config);
+        let idle = Feedback::default().snapshot(Demand::default(), short.turn, self, None);
+        short.tuner.workers = (0..workers)
+            .map(|_| CachePadded::new(Mutex::new(idle)))
+            .collect();
+    }
+
     pub(super) fn new(order: ShortOrder, tuning: ThreeClassTuning) -> Self {
         Self {
             order,
@@ -530,6 +543,10 @@ fn drive<const FAIR: bool>(
         .as_mut()
         .unwrap()
         .scale(meter.settings.request);
+    let observe = shared
+        .three
+        .as_ref()
+        .is_some_and(|t| t.tuning.adaptive_shares || t.exchange.is_some());
     while !pool.stopped() {
         let old_request = meter.settings.request;
         meter.tick(pool, false);
@@ -550,12 +567,19 @@ fn drive<const FAIR: bool>(
             result = balance.pick::<FAIR>(&mut fifo, &mut worker, &mut fair, true);
             if matches!(result, Steal::Empty) {
                 meter.tick(pool, true);
-                pool.parking.sleep(worker.id);
                 feedback = Feedback::default();
                 long_cost = exchange::LongCost::default();
                 if let Some(exchange) = &mut fair.exchange {
                     exchange.reset();
+                    let idle = feedback.snapshot(
+                        Demand::default(),
+                        shared.turn,
+                        shared.three.as_ref().unwrap(),
+                        Some(exchange),
+                    );
+                    *shared.tuner.workers[worker.id].lock().unwrap() = idle;
                 }
+                pool.parking.sleep(worker.id);
                 worker
                     .private
                     .as_mut()
@@ -626,6 +650,8 @@ fn drive<const FAIR: bool>(
                 turn.ns = turn.ns.min(limit);
             }
             let before = item.time.v;
+            #[cfg(feature = "experimental-trace")]
+            let prior_service = service;
             let outcome = Task::run(
                 &mut item,
                 pool,
@@ -703,6 +729,8 @@ fn drive<const FAIR: bool>(
                     (stay_short, reference)
                 },
             );
+            #[cfg(feature = "experimental-trace")]
+            trace::finish(fresh, short, service - prior_service);
             polls += 1;
             // Only the first adaptive Fresh yield can extend the initial
             // service limit. Check it against the sampled budget below.
@@ -741,6 +769,12 @@ fn drive<const FAIR: bool>(
         if batch_long && service > 0 {
             long_cost.record(service, polls);
         }
+        let mut sample_long = false;
+        let due = FAIR
+            && fair.exchange.as_mut().is_some_and(|x| {
+                sample_long = !short && x.sampling_long();
+                x.finish_turn(pool, fresh, short, service)
+            });
         if FAIR && let Some(three) = &shared.three {
             let shares = feedback.shares;
             balance.charge_weighted(short, service, shares.long_cost);
@@ -752,8 +786,9 @@ fn drive<const FAIR: bool>(
                 };
                 fair.charge_intake(fresh, cost * service);
             }
-            if three.tuning.adaptive_shares && feedback.record(fresh, service) {
-                feedback.sample(&fifo, three, fair.waiting(rank.len()), pool.long_backlog());
+            let sample = observe && feedback.record(fresh, service);
+            if sample || sample_long {
+                feedback.sample(&fifo, three, &fair, rank.len(), pool, sample);
             }
         } else {
             balance.charge(short, service);
@@ -761,11 +796,6 @@ fn drive<const FAIR: bool>(
                 fair.charge(service);
             }
         }
-        let due = FAIR
-            && fair
-                .exchange
-                .as_mut()
-                .is_some_and(|x| x.finish_turn(pool, fresh, short, service));
         if !matches!(outcome, Outcome::Requeue) || pool.stopped() {
             continue;
         }

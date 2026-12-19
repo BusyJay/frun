@@ -311,6 +311,20 @@ impl Exchange {
         self.long_period.turn_budget()
     }
 
+    pub(super) fn sampling_long(&self) -> bool {
+        self.long_period.adaptive && self.long_period.sample_in == 0
+    }
+
+    pub(super) fn snapshot(&self, adaptive: bool) -> (usize, Duration, ShortTurn) {
+        let p = &self.long_period;
+        let turn = if adaptive && p.sample_in > 0 {
+            ShortTurn::Service(Duration::from_nanos(p.turn_budget() as u64))
+        } else {
+            ShortTurn::Polls(1)
+        };
+        (p.pressure, Duration::from_nanos(p.limit), turn)
+    }
+
     pub(super) fn tune_short(&mut self, target: u64) {
         if self.short_period.adaptive {
             self.short_period.wait = Some(WaitWindow {

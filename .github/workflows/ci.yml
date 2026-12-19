@@ -57,10 +57,13 @@ jobs:
         env:
           MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-strict-provenance -Zmiri-many-seeds=0..8
         run: cargo miri test --workspace --lib
-      - name: Check pinned joined futures and task notifications
+      - name: Check pinned joined futures, notifications and parking handoffs
         env:
           MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-strict-provenance -Zmiri-many-seeds=0..8
-        run: cargo miri test -p frun-runtime --lib --features experimental -- experimental::join experimental::task
+        run: >-
+          cargo miri test -p frun-runtime --lib --features experimental --
+          experimental::join experimental::task experimental::parking
+          experimental::tests::racing_ticket_and_registration_cannot_both_miss
 
   test:
     name: Test (${{ matrix.os }})
@@ -81,5 +84,7 @@ jobs:
       - run: cargo +stable test -p frun-runtime --features experimental
       - name: Exercise the adaptive executor benchmark
         run: cargo +stable bench -p frun-runtime --features experimental --bench executor -- --test
+      - name: Replay adaptive scheduling workloads
+        run: cargo +stable bench -p frun-runtime --features experimental-trace --bench adaptive -- --test
       - name: Smoke-test workspace benchmarks
         run: cargo +stable bench --workspace -- --test

@@ -38,8 +38,9 @@ A yield requests another opportunity to run. It does not promise that
 a peer runs first. A poll cannot be preempted. Dropping a join leaves
 the job running. A panic or cancellation resolves a retained join with
 `JoinError`. Dropping the pool closes admission, wakes sleepers and
-cancels unfinished work. Dropping it on a worker avoids joining the
-worker or blocking on a sibling. The [README example](../README.md)
+cancels unfinished work. A non-worker thread joins the workers.
+A worker from any frun pool skips joining because workers
+can drop each other's pools in a cycle. The [README example](../README.md)
 shows how to submit and observe work.
 
 A spawner may outlive its pool. All spawn methods consume the future.
@@ -60,7 +61,7 @@ stealable. If the refill fails it can steal from peers.
 
 Service debt selects a class. Within Fresh, a chain of foreground
 children can keep the owner end busy indefinitely. To break that
-chain, each worker counts successful Fresh dispatches, excluding
+chain, each worker counts successful Fresh dispatches, including
 overflow recovery. It probes before the normal search as follows.
 
 - Every eighth dispatch, try to take one packet from the injector.
@@ -303,6 +304,21 @@ turn's mean poll cost. After each subsequent Long turn, use seven
 eighths of the old estimate and one eighth of the new mean. Parking
 resets the estimate, pressure samples, poll window and period.
 
+### Observing the controller
+
+`Executor::tuning()` reports the learned Short allowance before the
+per-poll pressure cap. Distinguish per-task Long residency from
+worker-local rotation with `LongScheduling`. Exchange pools return
+one snapshot per worker, in worker index order. Report the current
+Long period and smoothed FIFO depth, the Fresh and Short waiting
+estimates and the turn budgets implied by that sample. A Long turn
+with a sample due allows only one poll. A later first yield may see
+different queues, and poll cost further limits Long repolls.
+
+Publish at worker service sample boundaries and on Long pressure
+updates. Reset to idle estimates when parking. Each worker reports
+independently. The observations need not describe a single instant.
+
 ### Ownership and notification
 
 Require `F: Future + Send + 'static` for every submission and
@@ -368,7 +384,8 @@ Cover the following invariants with focused tests.
   polled and is dropped once. Check cancellation before the first poll
   and during suspension. A panic or cancellation must resolve a
   retained join with `Err(JoinError)` exactly once. Check that a worker
-  can execute another job after a task panics.
+  can execute another job after a task panics. Drop two and three pools
+  cyclically from active polls and verify that every drop returns.
 - Record the address of a `!Unpin` future at its first poll. Check it
   on subsequent polls and in `Drop` after handoff to another worker,
   including cancellation while suspended.
@@ -422,6 +439,8 @@ counter, verify that a failed measurement falls back to `Instant`
 for subsequent polls without repeating the measured poll.
 
 Evaluate scheduling policy separately from fixed-work throughput.
+Run the [adaptive replay](../crates/runtime/benches/adaptive/README.md)
+with `cargo bench -p frun-runtime --features experimental-trace --bench adaptive`.
 Following [RFC 0001](0001-project-direction.md) and
 [RFC 0005](0005-scheduler-evaluation.md), replay the same open-loop
 arrivals on the live executor across repeated release runs. Use a

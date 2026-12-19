@@ -211,6 +211,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn publication_hands_off_to_a_registered_sleeper() {
+        let parking = Parking::new(1);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                parking.attach(0);
+                parking.register(0);
+                // The signal may precede park or race its final idle check.
+                while parking.has_idle() {
+                    parking.sleep(0);
+                }
+                parking.withdraw(0);
+            });
+            while !parking.has_idle() {
+                thread::yield_now();
+            }
+            assert!(parking.signal());
+        });
+        assert_eq!(parking.idle_count(), 0);
+    }
+
+    #[test]
     fn batch_respects_budget_and_skips_empty_words() {
         let parking = Parking::new(2 * BITS + 2);
         for id in [0, BITS - 1, 2 * BITS, 2 * BITS + 1] {

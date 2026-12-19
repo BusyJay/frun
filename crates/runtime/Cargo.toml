@@ -9,6 +9,7 @@ description = "Runtime and work-stealing scheduler for frun."
 
 [features]
 experimental = ["dep:libc"]
+experimental-trace = ["experimental"]
 
 [dependencies]
 crossbeam-utils = "0.8"
@@ -41,3 +42,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(frun_loom)", "cfg(frun_que
 name = "executor"
 harness = false
 required-features = ["experimental"]
+
+[[bench]]
+name = "adaptive"
+harness = false
+required-features = ["experimental-trace"]

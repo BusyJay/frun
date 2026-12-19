@@ -17,9 +17,12 @@ mod parking;
 mod rank;
 mod split;
 mod task;
+#[cfg(feature = "experimental-trace")]
+#[doc(hidden)]
+pub mod trace;
 mod tuning;
 pub use split::{ExchangeConfig, FairShortConfig, ShortAdmission, ShortOrder, ThreeClassTuning};
-pub use tuning::{Budget, ShortTurn, TuningSnapshot, TwoClassConfig};
+pub use tuning::{Budget, LongScheduling, ShortTurn, TuningSnapshot, TwoClassConfig, WorkerTuning};
 
 use super::{
     queue::{Full, GlobalQueue, LocalQueue, Steal, Stealer},
@@ -83,6 +86,8 @@ struct Submitter {
 
 type Submission = CachePadded<Submitter>;
 thread_local! {
+    // Dedicated threads stay workers through queue and TLS destruction.
+    static WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SUBMITTER: usize = {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         NEXT.fetch_add(1, Relaxed) % SUBMITTERS
@@ -219,6 +224,7 @@ pub async fn yield_now() {
 
 /// Owns a fixed-size worker pool. Drop closes admission and cancels
 /// unfinished tasks. A non-worker drop waits for running polls to return.
+/// Drops on any frun worker skip joining, even across different pools.
 pub struct Executor {
     shared: Arc<Shared>,
     threads: Vec<JoinHandle<()>>,
@@ -280,7 +286,17 @@ impl Executor {
     }
 
     /// Latest aggregated estimates. Ordinary policies return None.
-    /// With fair Short, `long_request` reports the Short deadline increment.
+    /// Exchange pools report independent worker samples in index order.
+    ///
+    /// ```
+    /// use frun_runtime::experimental::{Executor, LongScheduling};
+    /// let pool = Executor::adaptive(2).unwrap();
+    /// let LongScheduling::Rotation(workers) = pool.tuning().unwrap().long else {
+    ///     unreachable!()
+    /// };
+    /// assert_eq!(workers.len(), 2);
+    /// assert_eq!(workers[0].long_period, std::time::Duration::from_millis(8));
+    /// ```
     pub fn tuning(&self) -> Option<TuningSnapshot> {
         self.shared.short.as_ref().map(|s| s.tuner.snapshot())
     }
@@ -311,7 +327,7 @@ impl Executor {
             }
             let mut queues = split::Continuations::new(order, tuning);
             if let Some(config) = exchange {
-                queues.exchange = Some(config);
+                queues.enable_exchange(short, config, workers);
                 for _ in 0..workers {
                     let (owner, peer) = LocalQueue::new(2).unwrap();
                     longs.push(owner);
@@ -375,13 +391,9 @@ impl Drop for Executor {
         let pool = &self.shared;
         pool.closed.store(true, Release);
         pool.parking.wake_all();
-        // A future may drop its own executor. Never join ourselves or
-        // block a worker waiting for a sibling that depends on this poll.
-        if !self
-            .threads
-            .iter()
-            .any(|w| w.thread().id() == thread::current().id())
-        {
+        // Workers in different pools can drop each other's executors.
+        // Joining any pool from a worker can close a wait cycle.
+        if !WORKER.get() {
             for worker in self.threads.drain(..) {
                 let _ = worker.join();
             }
@@ -555,6 +567,7 @@ impl<'a> Worker<'a> {
         long: Option<LocalQueue<Packet>>,
         fair: Option<(usize, ShortAdmission)>,
     ) {
+        WORKER.set(true);
         pool.parking.attach(id);
         let home = id % pool.global.len();
         let mut worker = Self {
