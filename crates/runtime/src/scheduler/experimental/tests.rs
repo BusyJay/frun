@@ -440,6 +440,67 @@ fn ticket_exhaustion_does_not_strand_a_local_refill() {
     }
 }
 
+fn check_adaptive_fresh_turn(depth: usize, ns: i128, budget: i128) {
+    let pool = Executor::exchanging(
+        1,
+        FairShortConfig::default(),
+        ThreeClassTuning::ALL,
+        ExchangeConfig {
+            short_interval: Duration::from_nanos(1),
+            ..ExchangeConfig::default()
+        },
+        Some(Budget::Fixed(Duration::from_micros(250))),
+        split::ExchangePolicy::Adaptive,
+    )
+    .unwrap();
+    let s = pool.spawner();
+    let (tx, rx) = mpsc::channel();
+    pool.spawner()
+        .spawn_detached(async move {
+            // One worker keeps the Fresh backlog fixed until the first yield.
+            for _ in 0..depth {
+                s.spawn_detached(async {}).unwrap();
+            }
+            // Long wins the next dispatch without adding to Fresh depth.
+            let other = tx.clone();
+            drop(
+                s.spawn_long(async move { other.send("long").unwrap() })
+                    .unwrap(),
+            );
+            task::POLL_SERVICE_NS.set(Some(ns));
+            yield_now().await;
+            tx.send("resume").unwrap();
+        })
+        .unwrap();
+    let expected = if ns < budget {
+        ["resume", "long"]
+    } else {
+        ["long", "resume"]
+    };
+    assert_eq!(
+        [recv(&rx), recv(&rx)],
+        expected,
+        "depth {depth}, first poll: {ns} ns"
+    );
+}
+
+#[test]
+fn adaptive_fresh_counts_the_first_poll_against_its_own_budget() {
+    for ns in [499_000, 500_000, 501_000, 1_249_999, 1_250_000] {
+        check_adaptive_fresh_turn(0, ns, 1_250_000);
+    }
+}
+
+#[test]
+fn adaptive_fresh_preserves_the_one_microsecond_floor_under_pressure() {
+    // The generic turn limit drops below 1 µs at depth 4,000.
+    for ns in [498, 499, 999, 1_000] {
+        check_adaptive_fresh_turn(8_000, ns, 1_000);
+    }
+    check_adaptive_fresh_turn(3_999, 750, 1_000);
+    check_adaptive_fresh_turn(4_000, 999, 1_000);
+}
+
 #[test]
 fn hot_self_wake_does_not_block_new_arrivals() {
     let pool = Executor::new(1, Policy::Eevdf).unwrap();

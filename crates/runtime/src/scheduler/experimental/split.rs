@@ -704,8 +704,11 @@ fn drive<const FAIR: bool>(
                 },
             );
             polls += 1;
+            // Only the first adaptive Fresh yield can extend the initial
+            // service limit. Check it against the sampled budget below.
+            let sample_fresh = fresh && adaptive && polls == 1 && turn.ns != i128::MAX;
             if (!stay_short && !batch_long)
-                || turn.exhausted(polls, service)
+                || (turn.exhausted(polls, service) && !sample_fresh)
                 || !matches!(outcome, Outcome::Requeue)
                 || (!FAIR && polls == 1 && shared.backlogged(before))
                 || pool.stopped()
