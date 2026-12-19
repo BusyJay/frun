@@ -121,11 +121,11 @@ impl Feedback {
         adaptive: bool,
     ) -> i128 {
         let demand = Demand::sample(fifo, three, ranked);
-        let limit = demand.limit(fresh, cap).max(1);
         if fresh && adaptive {
-            demand.fresh_limit(limit)
+            // The generic queue discount can fall below the Fresh floor.
+            demand.fresh_limit(cap)
         } else {
-            limit
+            demand.limit(fresh, cap).max(1)
         }
     }
 
@@ -208,6 +208,40 @@ mod tests {
             assert_eq!(demand.fresh_limit(500_000), expected);
         }
         assert_eq!(Demand { fresh: 2, short: 0 }.fresh_limit(30_000), 30_000);
+    }
+
+    #[test]
+    fn adaptive_fresh_floor_survives_an_empty_short_queue() {
+        let (mut locals, shared) = lanes(Some(TwoClassConfig::default()), 1);
+        let shared = shared.unwrap();
+        let three = Continuations::new(ShortOrder::GlobalFifo, ThreeClassTuning::ALL);
+        let owner = RefCell::new(Some(Local {
+            pool: 0,
+            queue: locals.pop().unwrap().unwrap(),
+            foreground: false,
+        }));
+        let fifo = Fifo {
+            shared: &shared,
+            owner: &owner,
+            id: 0,
+            seed: 0,
+            turns: 0,
+            revealed: false,
+        };
+        let mut depth = 0;
+        for target in [3_999, 4_000, 8_000] {
+            while depth < target {
+                let task = Runnable::new(Work::Detached(Box::pin(async {})));
+                shared.queue.push(Packet::Fresh(task, Duration::ZERO));
+                depth += 1;
+            }
+            assert_eq!(
+                Feedback::limit(&fifo, &three, 0, true, 500_000, true),
+                1_000,
+                "Fresh depth {depth}"
+            );
+        }
+        assert_eq!(Feedback::limit(&fifo, &three, 0, true, 500_000, false), 499);
     }
 
     #[test]
