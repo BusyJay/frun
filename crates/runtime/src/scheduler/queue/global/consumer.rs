@@ -58,6 +58,19 @@ impl<T> GlobalQueue<T> {
         self.take(limit, timeout, |item| dst.push(item))
     }
 
+    // A sole worker has no thieves. Keep the refill in ticket order
+    // without publishing the suffix through the concurrent local deque.
+    #[cfg(all(feature = "experimental", not(frun_loom)))]
+    pub(in crate::scheduler) fn refill(
+        &self,
+        dst: &mut std::collections::VecDeque<T>,
+        limit: usize,
+    ) {
+        // No allocation or user code can run in the claim callback.
+        let limit = limit.min(dst.capacity() - dst.len());
+        self.take(limit, Duration::ZERO, |item| dst.push_back(item));
+    }
+
     // Only non-panicking sinks with sufficient capacity may take ownership.
     pub(super) fn take(&self, limit: usize, timeout: Duration, mut put: impl FnMut(T)) -> usize {
         self.take_indexed(limit, timeout, |item, _| put(item))
@@ -96,7 +109,7 @@ impl<T> GlobalQueue<T> {
                 if hint.saturating_sub(first) >= limit {
                     hint
                 } else {
-                    cursors.issued.load(Relaxed).min(LIMIT)
+                    cursors.issued.load(TICKET_ORDER).min(LIMIT)
                 }
             };
             if first >= issued {
