@@ -202,12 +202,14 @@ fn a_parked_peer_can_steal_from_a_blocked_parent() {
 
 #[test]
 fn recursive_foreground_leaves_turns_for_both_queues() {
-    fn chain(s: Spawner, count: Arc<AtomicUsize>) {
+    fn chain(s: Spawner, count: Arc<AtomicUsize>, done: mpsc::Sender<()>) {
         let next = s.clone();
         drop(
             s.spawn_foreground(async move {
                 if count.fetch_add(1, Relaxed) < 100 {
-                    chain(next, count);
+                    chain(next, count, done);
+                } else {
+                    done.send(()).unwrap();
                 }
             })
             .unwrap(),
@@ -216,6 +218,7 @@ fn recursive_foreground_leaves_turns_for_both_queues() {
     let pool = pool_with_limit(1);
     let s = pool.spawner();
     let (tx, rx) = mpsc::channel();
+    let (done, finished) = mpsc::channel();
     pool.spawner()
         .spawn_detached(async move {
             let count = Arc::new(AtomicUsize::new(0));
@@ -226,13 +229,15 @@ fn recursive_foreground_leaves_turns_for_both_queues() {
             };
             drop(s.spawn_background(sample(true)).unwrap());
             drop(s.spawn(sample(false)).unwrap());
-            chain(s, count);
+            chain(s, count, done);
         })
         .unwrap();
     let (local, global_delay) = recv(&rx);
     assert!(!local && global_delay > 0 && global_delay < BATCH);
     let (local, local_delay) = recv(&rx);
     assert!(local && local_delay > 0 && local_delay < 2 * BATCH);
+    // Keep admission open until the last recursive spawn succeeds.
+    recv(&finished);
 }
 
 #[test]

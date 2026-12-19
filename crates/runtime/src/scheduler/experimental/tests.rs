@@ -615,6 +615,9 @@ fn check_steal(pool: Executor) {
     }
     release.send(()).unwrap();
     assert!(recv(&ready) < BATCH);
+    // More stolen tasks may report before shutdown. Keep ready alive
+    // until the last worker has returned from its poll.
+    drop(pool);
 }
 
 #[test]
