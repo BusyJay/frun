@@ -254,18 +254,18 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ready_poll_does_not_clone_the_waker() {
+    fn panic_on_clone() -> Waker {
         use std::task::RawWakerVTable;
-        static VTABLE: RawWakerVTable = RawWakerVTable::new(
-            |_| panic!("cloned a waker after publication"),
-            |_| {},
-            |_| {},
-            |_| {},
-        );
+        static VTABLE: RawWakerVTable =
+            RawWakerVTable::new(|_| panic!("waker clone failed"), |_| {}, |_| {}, |_| {});
         // SAFETY: the callbacks own no resources and ignore the data pointer
         // on all threads. The clone callback always unwinds.
-        let waker = unsafe { Waker::new(std::ptr::null(), &VTABLE) };
+        unsafe { Waker::new(std::ptr::null(), &VTABLE) }
+    }
+
+    #[test]
+    fn ready_poll_does_not_clone_the_waker() {
+        let waker = panic_on_clone();
         let (mut join, mut work) = wrap(async { 42 });
         assert!(
             work.poll(&mut Context::from_waker(Waker::noop()))
@@ -274,6 +274,49 @@ mod tests {
         let mut cx = Context::from_waker(&waker);
         assert_eq!(Pin::new(&mut join).poll(&mut cx), Poll::Ready(Ok(42)));
         assert!(Pin::new(&mut join).poll(&mut cx).is_pending());
+    }
+
+    #[test]
+    fn waiter_replacement_survives_panicking_clone_and_drop() {
+        struct Waiter {
+            wakes: Arc<AtomicUsize>,
+            panic_on_drop: bool,
+        }
+        impl Wake for Waiter {
+            fn wake(self: Arc<Self>) {
+                self.wakes.fetch_add(1, Relaxed);
+            }
+        }
+        impl Drop for Waiter {
+            fn drop(&mut self) {
+                assert!(!self.panic_on_drop, "waker drop failed");
+            }
+        }
+
+        let (mut join, mut work) = wrap(async { 42 });
+        let mut poll = |waker: &Waker| Pin::new(&mut join).poll(&mut Context::from_waker(waker));
+        // Leave the slot holding the last reference to the first waiter.
+        let first = Arc::new(AtomicUsize::new(0));
+        let last = Arc::new(AtomicUsize::new(0));
+        let waiter = |wakes: &Arc<AtomicUsize>, panic_on_drop| {
+            Waker::from(Arc::new(Waiter {
+                wakes: wakes.clone(),
+                panic_on_drop,
+            }))
+        };
+        assert!(poll(&waiter(&first, true)).is_pending());
+        // A failed clone must leave the old waiter installed. Replacing
+        // it must release the slot before its destructor can unwind.
+        assert!(catch_unwind(AssertUnwindSafe(|| poll(&panic_on_clone()))).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| poll(&waiter(&last, false)))).is_err());
+
+        assert!(
+            work.poll(&mut Context::from_waker(Waker::noop()))
+                .is_ready()
+        );
+        assert_eq!(first.load(Relaxed), 0);
+        assert_eq!(last.load(Relaxed), 1);
+        assert_eq!(poll(Waker::noop()), Poll::Ready(Ok(42)));
     }
 
     #[test]

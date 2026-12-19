@@ -143,6 +143,37 @@ impl<T, M> Slot<T, M> {
     }
 }
 
+#[cfg(all(test, not(frun_loom)))]
+#[test]
+fn idle_wake_transfers_metadata_once_and_running_wakes_coalesce() {
+    let slot = Slot::new();
+    // SAFETY: this thread is the initial poll owner.
+    let idle = unsafe { slot.pending(Box::new(17), false, || Box::new(42)) };
+    assert!(matches!(idle, Return::Idle));
+
+    std::thread::scope(|scope| {
+        let packet = slot.wake().unwrap();
+        assert!(slot.wake().is_none());
+        let task = &slot;
+        scope.spawn(move || {
+            assert_eq!(*packet, 42);
+            // SAFETY: the idle wake completed before handing off the packet.
+            let work = unsafe { task.claim() }.unwrap();
+            assert_eq!(*work, 17);
+            assert!(task.wake().is_none());
+            assert!(task.wake().is_none());
+            assert!(task.notified());
+            // SAFETY: this thread owns the claim. A notified poll must
+            // requeue its work without constructing idle metadata.
+            let result = unsafe { task.pending(work, false, || unreachable!()) };
+            assert!(matches!(result, Return::Requeue));
+        });
+    });
+    assert_eq!(*slot.close().unwrap(), 17);
+    assert!(slot.close().is_none());
+    assert!(slot.wake().is_none());
+}
+
 #[cfg(frun_loom)]
 mod tests {
     use super::*;

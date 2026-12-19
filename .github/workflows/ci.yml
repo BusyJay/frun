@@ -57,7 +57,7 @@ jobs:
         env:
           MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-strict-provenance -Zmiri-many-seeds=0..8
         run: cargo miri test --workspace --lib
-      - name: Check pinned joined futures and scoped wakers
+      - name: Check pinned joined futures and task notifications
         env:
           MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-strict-provenance -Zmiri-many-seeds=0..8
         run: cargo miri test -p frun-runtime --lib --features experimental -- experimental::join experimental::task
