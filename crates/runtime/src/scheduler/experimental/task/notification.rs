@@ -268,15 +268,30 @@ mod tests {
 
     #[test]
     fn queued_notification_synchronizes_with_claim() {
+        check_coalesced_wake(QUEUED);
+    }
+
+    #[test]
+    fn repeated_wake_while_notified_synchronizes_with_next_poll() {
+        check_coalesced_wake(NOTIFIED);
+    }
+
+    fn check_coalesced_wake(initial: u8) {
         use loom::sync::atomic::AtomicUsize;
-        loom::model(|| {
+        loom::model(move || {
             let slot = Arc::new(Slot::<usize, ()>::new());
             slot.wake();
-            // SAFETY: initial poll owns the data.
-            assert!(matches!(
-                unsafe { slot.pending(1, false, || ()) },
-                Return::Requeue
-            ));
+            let requeue = || {
+                // SAFETY: the initial poll owns the data and calls this once.
+                assert!(matches!(
+                    unsafe { slot.pending(1, false, || ()) },
+                    Return::Requeue
+                ));
+            };
+            if initial == QUEUED {
+                requeue();
+            }
+            assert_eq!(slot.state.load(Relaxed), initial);
             let data = Arc::new(AtomicUsize::new(0));
             let task = slot.clone();
             let written = data.clone();
@@ -284,8 +299,13 @@ mod tests {
                 written.store(1, Relaxed);
                 task.wake()
             });
+            if initial == NOTIFIED {
+                requeue();
+            }
             // SAFETY: we own the unique requeued entry.
             assert_eq!(unsafe { slot.claim() }, Some(1));
+            // Read before joining. Only the notification protocol may
+            // carry the writer's store to this poll.
             let seen = data.load(Relaxed);
             // If the wake ran after claim it must have left a notification.
             // SAFETY: this thread just claimed the poll.
