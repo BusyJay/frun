@@ -495,23 +495,32 @@ fn check_adaptive_fresh_turn(depth: usize, ns: i128, budget: i128) {
     let pool = Executor::adaptive(1).unwrap();
     let s = pool.spawner();
     let (tx, rx) = mpsc::channel();
-    pool.spawner()
-        .spawn_detached(async move {
-            // One worker keeps the Fresh backlog fixed until the first yield.
-            for _ in 0..depth {
-                s.spawn_detached(async {}).unwrap();
-            }
-            // Long wins the next dispatch without adding to Fresh depth.
-            let other = tx.clone();
-            drop(
-                s.spawn_long(async move { other.send("long").unwrap() })
-                    .unwrap(),
-            );
-            task::POLL_SERVICE_NS.set(Some(ns));
-            yield_now().await;
-            tx.send("resume").unwrap();
-        })
-        .unwrap();
+    let fresh = async move {
+        // One worker keeps the Fresh backlog fixed until the first yield.
+        for _ in 0..depth {
+            s.spawn_detached(async {}).unwrap();
+        }
+        // Long wins the next dispatch without adding to Fresh depth.
+        let other = tx.clone();
+        drop(
+            s.spawn_long(async move { other.send("long").unwrap() })
+                .unwrap(),
+        );
+        task::POLL_SERVICE_NS.set(Some(ns));
+        yield_now().await;
+        tx.send("resume").unwrap();
+    };
+    // A worker that parked before submission may defer Long probes after
+    // an empty search. A successful Long dispatch clears that deferral.
+    // Publish Fresh from this poll so no empty search can intervene.
+    let start = pool.spawner();
+    drop(
+        pool.spawner()
+            .spawn_long(async move {
+                start.spawn_detached(fresh).unwrap();
+            })
+            .unwrap(),
+    );
     let expected = if ns < budget {
         ["resume", "long"]
     } else {

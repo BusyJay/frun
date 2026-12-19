@@ -61,7 +61,7 @@ stealable. If the refill fails it can steal from peers.
 
 Service debt selects a class. Within Fresh, a chain of foreground
 children can keep the owner end busy indefinitely. To break that
-chain, each worker counts successful Fresh dispatches, excluding
+chain, each worker counts successful Fresh dispatches, including
 overflow recovery. It probes before the normal search as follows.
 
 - Every eighth dispatch, try to take one packet from the injector.
