@@ -650,6 +650,8 @@ fn drive<const FAIR: bool>(
                 turn.ns = turn.ns.min(limit);
             }
             let before = item.time.v;
+            #[cfg(feature = "experimental-trace")]
+            let prior_service = service;
             let outcome = Task::run(
                 &mut item,
                 pool,
@@ -727,6 +729,8 @@ fn drive<const FAIR: bool>(
                     (stay_short, reference)
                 },
             );
+            #[cfg(feature = "experimental-trace")]
+            trace::finish(fresh, short, service - prior_service);
             polls += 1;
             // Only the first adaptive Fresh yield can extend the initial
             // service limit. Check it against the sampled budget below.

@@ -439,6 +439,8 @@ counter, verify that a failed measurement falls back to `Instant`
 for subsequent polls without repeating the measured poll.
 
 Evaluate scheduling policy separately from fixed-work throughput.
+Run the [adaptive replay](../crates/runtime/benches/adaptive/README.md)
+with `cargo bench -p frun-runtime --features experimental-trace --bench adaptive`.
 Following [RFC 0001](0001-project-direction.md) and
 [RFC 0005](0005-scheduler-evaluation.md), replay the same open-loop
 arrivals on the live executor across repeated release runs. Use a

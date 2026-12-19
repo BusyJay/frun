@@ -17,6 +17,9 @@ mod parking;
 mod rank;
 mod split;
 mod task;
+#[cfg(feature = "experimental-trace")]
+#[doc(hidden)]
+pub mod trace;
 mod tuning;
 pub use split::{ExchangeConfig, FairShortConfig, ShortAdmission, ShortOrder, ThreeClassTuning};
 pub use tuning::{Budget, LongScheduling, ShortTurn, TuningSnapshot, TwoClassConfig, WorkerTuning};

@@ -84,5 +84,7 @@ jobs:
       - run: cargo +stable test -p frun-runtime --features experimental
       - name: Exercise the adaptive executor benchmark
         run: cargo +stable bench -p frun-runtime --features experimental --bench executor -- --test
+      - name: Replay adaptive scheduling workloads
+        run: cargo +stable bench -p frun-runtime --features experimental-trace --bench adaptive -- --test
       - name: Smoke-test workspace benchmarks
         run: cargo +stable bench --workspace -- --test
