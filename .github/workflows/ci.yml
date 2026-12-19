@@ -26,6 +26,10 @@ jobs:
         env:
           RUSTFLAGS: --cfg frun_loom
         run: cargo +stable test -p frun-runtime --release --lib
+      - name: Model worker registration racing with publication
+        env:
+          RUSTFLAGS: --cfg frun_loom
+        run: cargo +stable test -p frun-runtime --release --lib --features experimental -- scheduler::parking::model
       - name: Model task notifications and joined result ownership
         env:
           RUSTFLAGS: --cfg frun_loom

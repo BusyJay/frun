@@ -18,6 +18,16 @@ fn cached_scale() -> Option<Scale> {
     (rate != 0).then_some(Scale(rate))
 }
 
+fn supported(
+    cpuid_mode: libc::c_long,
+    cache: &OnceLock<bool>,
+    probe: impl FnOnce() -> bool,
+) -> bool {
+    // CPUID permission is per thread. Never cache a denied or failed
+    // query as a property of the host, or bypass it on a cache hit.
+    cpuid_mode == 1 && *cache.get_or_init(probe)
+}
+
 fn available() -> bool {
     let mut mode = 0i32;
     // SAFETY: PR_GET_TSC writes an int to this live, aligned slot.
@@ -26,8 +36,13 @@ fn available() -> bool {
     if rc != 0 || mode != libc::PR_TSC_ENABLE {
         return false;
     }
+    // Linux x86 UAPI <asm/prctl.h>. CPUID can fault even with TSC
+    // enabled. ARCH_GET_CPUID returns the mode directly.
+    const ARCH_GET_CPUID: libc::c_int = 0x1011;
+    // SAFETY: this read-only arch_prctl operation ignores its address.
+    let cpuid_mode = unsafe { libc::syscall(libc::SYS_arch_prctl, ARCH_GET_CPUID, 0usize) };
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
-    *SUPPORTED.get_or_init(|| {
+    supported(cpuid_mode, &SUPPORTED, || {
         __cpuid(1).edx & (1 << 4) != 0
             && __cpuid(0x8000_0000).eax >= 0x8000_0007
             && __cpuid(0x8000_0007).edx & (1 << 8) != 0
@@ -193,6 +208,20 @@ impl Counter {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn cpuid_permission_is_checked_before_probing_or_using_cached_support() {
+        let cache = OnceLock::new();
+        for mode in [0, -1] {
+            assert!(!supported(mode, &cache, || panic!("CPUID unavailable")));
+        }
+        assert!(cache.get().is_none());
+        assert!(supported(1, &cache, || true));
+        for mode in [0, -1] {
+            assert!(!supported(mode, &cache, || panic!("unexpected probe")));
+        }
+        assert!(supported(1, &cache, || panic!("expected cached support")));
+    }
 
     #[test]
     fn converts_deltas_without_truncating_the_product() {
