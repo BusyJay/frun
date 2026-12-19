@@ -32,8 +32,13 @@ impl Work {
 }
 pub(super) type Ready = Entry<Runnable>;
 
+// Owned by exactly one running, ready or idle task. Never rebase these
+// fields with virtual time when moving between workers.
 #[derive(Default, Clone, Copy)]
-pub(super) struct Account {}
+pub(super) struct Account {
+    // Starts at zero on entry into Long. Never used for Short classification.
+    pub long_service: u64,
+}
 
 // A new future cannot have exposed a waker yet. The ready entry alone
 // keeps it alive, including during a transfer between workers.
