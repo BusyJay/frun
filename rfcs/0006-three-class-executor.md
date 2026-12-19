@@ -42,12 +42,31 @@ worker or blocking on a sibling.
 
 ### Admission and service
 
-Ordinary jobs begin in the Fresh injector. A worker claims up to 16
-packets, takes the first and makes the suffix stealable. After a miss
-it can steal from peers. Fresh gets one turn. A self-wake can continue
-the turn within the limits below. An actual suspension ends it. Every
-remaining job resumes in Short or Long. A first poll that finishes can
-avoid allocating a shared task unless its waker was cloned.
+Ordinary jobs begin in the global Fresh injector. A worker normally
+pops from the owner end of its local deque. On a miss it claims up to
+16 packets from the injector, takes the first and makes the suffix
+stealable. If the refill fails it can steal from peers.
+
+Service debt selects a class. Within Fresh, a chain of foreground
+children can keep the owner end busy indefinitely. To break that
+chain, each worker counts successful Fresh dispatches, excluding
+overflow recovery. It probes before the normal search as follows.
+
+- Every eighth dispatch, try to take one packet from the injector.
+- On the 15th dispatch in each group of 16, try to steal one packet
+  from the opposite end of the local deque if a foreground push
+  succeeded since the most recent local miss or opposite-end check.
+
+On a miss, resume the normal search. With continued Fresh dispatches,
+even a single worker gives both sources regular opportunities to run.
+These intervals bound the spacing of probes during a foreground chain.
+Competing claims, new background pushes and unbounded poll durations
+preclude a per-task latency guarantee.
+
+Fresh gets one turn. A self-wake can continue the turn within the
+limits below. An actual suspension ends it. Every remaining job
+resumes in Short or Long. A first poll that finishes can avoid
+allocating a shared task unless its waker was cloned.
 
 The following are initial settings of the adaptive constructor.
 They guide scheduling without guaranteeing a latency bound.
@@ -56,7 +75,13 @@ They guide scheduling without guaranteeing a latency bound.
 | --- | --- |
 | Fresh | At the first yield, estimate depth from the local queue and this worker's share of the global queue. At depth zero or one allow up to 1.25 ms. Otherwise cap the turn by a 180 µs window divided by depth, with a 1 µs floor. |
 | Short | Use a live allowance for cumulative poll service and a separate turn limit starting at 500 µs. Revisit both under pressure. Exchange the running continuation when the rank is full and a replacement is available. |
-| Long | Maintain an independent rank and rotate the running continuation at service boundaries. Permit up to 16 consecutive polls within the remaining time budget. Long stays Long after suspension. |
+| Long | Maintain an independent rank and check for rotation at service boundaries. Permit up to 16 consecutive polls within the remaining time budget. Long stays Long after suspension. |
+
+On the first Fresh self-wake, compute the Fresh budget before testing
+turn exhaustion. Count the first poll against that budget. The 500 µs
+Short limit applies only to Short turns. At low depth, a 501 µs first
+poll can therefore leave 749 µs for further Fresh polls, provided the
+task remains below its cumulative allowance.
 
 Charge each poll at least one nanosecond including the final poll.
 Use elapsed time around the poll, excluding waiting and scheduling.
@@ -73,16 +98,32 @@ every 2 ms of worker service. Under pressure Fresh can receive twice
 Short's share. Heavy pending demand increases the cost charged to Long
 from four to nine. A quiet foreground can lower it to two.
 
-Short starts at 5 ms. Use the 95th percentile of completed lifetimes
-plus 25% headroom after 256 observations. Bound the learned allowance
-to 8 µs through 5 ms. Service milestones from jobs still running
-guard against premature reductions. Recheck the current estimate
-after each Short or Fresh poll. Stealing and sleeping preserve the
-task's cumulative service. The pressure cap divides 20 ms by the
-combined Fresh and Short backlog per worker, subject to a floor derived
-from the last poll and the configured minimum. A lower learned grant
-still applies. Service beyond the live allowance moves a pending task
-to Long with fresh virtual keys.
+The learned Short allowance starts at 5 ms. Calibrate it after at
+least 256 completed tasks. Target the 95th percentile of cumulative
+poll service per completed task plus 25% headroom. Decay history
+with a one-second half-life. Limit ordinary adjustments to 25% of
+the current allowance. If the recent and historical 95th percentiles
+differ by a factor of four or more with at least 256 new completions,
+discard history and recalibrate without the step limit. Bound the
+allowance to 8 µs through 5 ms.
+Service milestones from jobs still running guard against premature
+reductions. Stealing and sleeping preserve cumulative service.
+
+After each pending Fresh or Short poll, compare cumulative service
+with the live allowance. Use the configured minimum (8 µs by default),
+the service charged for that poll and the two global queue depths.
+For positive depth, compute the allowance in integer nanoseconds.
+
+```text
+floor = max(minimum, 1.25 ms - min(last_poll, 250 µs))
+depth = ceil((global_fresh + global_short) / workers)
+allowance = min(learned, max(floor, 20 ms / depth))
+```
+
+At zero depth, use the learned allowance directly. The floor limits
+only the pressure adjustment, so a lower learned allowance still
+wins. If `cumulative_service >= allowance`, end the turn and move the
+pending task to Long with fresh virtual keys.
 
 At the first Short yield, scale the turn by queue depth. When Fresh
 is empty a floor of up to 80 µs amortizes dispatch. A worker that spent
@@ -95,9 +136,24 @@ Within a class use equal-weight earliest eligible virtual deadline
 first. Virtual time advances by service per resident. The default
 request is 8 µs. Transfer relative credit or debt with a 250 µs bound.
 Keep at most one stealable offer per rank and account for its origin
-on return. When an exchange is due, claim a replacement first, then
-send the just-polled runnable to the waiting FIFO. A peer already
-admitted to the rank keeps its place. Short checks every turn.
+on return. Count both the running task and any outstanding offer
+toward capacity. Short checks for exchange after every turn.
+
+Each worker accumulates poll service across all its Long tasks.
+Charge the entire turn, including any final poll, at the end of each
+Long turn. When the total reaches or exceeds the current period,
+reset it to zero and allow one exchange attempt. Discard any overshoot
+even if no exchange takes place. Parking also clears the counter.
+A migrating task carries its lifetime service while the rotation
+counter stays with the worker.
+
+For either class, exchange only if the just-polled task remains
+runnable in that class, the rank is full and the worker successfully
+claims a replacement from the waiting FIFO. Admit the replacement
+before appending the just-polled task to the FIFO. Other residents
+keep their places. If the rank has space or the claim fails, retain
+the runnable locally. Completion or suspension leaves a vacancy for
+normal admission and never displaces a peer.
 
 Sample Long pressure every millisecond of Long service. Depth increases
 apply immediately and decreases decay halfway. Divide the 8 ms rotation
@@ -111,12 +167,19 @@ Stop at either bound. These limits can overshoot by one poll.
 
 ### Ownership and notification
 
-Exactly one queue packet or running worker owns poll access. A new
-future lives in its packet. A suspended task is rooted in a sharded
-registry until retirement or shutdown. An idle wake takes resume
-metadata before publishing the unique ready packet. A claim acquires
-the work cell. Closing a running task delegates its cleanup to the
-owner. Closing idle or queued work excludes subsequent claims.
+Require `F: Future + Send + 'static` for every submission and
+`F::Output: Send + 'static` for joinable jobs. Pin the future before
+its first poll and keep it at the same address through suspension,
+worker migration, stealing and cancellation until it is dropped in
+place. Queue transfers move only a handle to the pinned storage.
+
+Exactly one queue packet or running worker owns poll access to a
+runnable task. Polling and destruction of the future are mutually
+exclusive. A suspended task is rooted in a sharded registry until
+retirement or shutdown. An idle wake takes resume metadata before
+publishing the unique ready packet. A claim acquires the work cell.
+Closing a running task delegates its cleanup to the owner. Closing
+idle or queued work excludes subsequent claims.
 
 A borrowed waker may be used on scoped threads during one poll.
 Borrowed callbacks set a shared flag. A clone owns an Arc to the task
@@ -128,12 +191,18 @@ External wakes retain release ordering even when already notified.
 
 Each join allocation has one driver and one reader. One AtomicU8
 tracks the payload and both owners. OPEN and WAITING permit a claim.
-REGISTERING and COMPLETING protect the shared payload. Prepare the
-result, release the driver into READY and then invoke the waiter.
-A reader may release into DETACHED during completion without touching
-the payload. Only the last owner, after acquiring the other's release,
-may reconstruct the original Box. Both views preserve the pinned job's
-layout and drop glue. Move user data out before callbacks. Direct
+REGISTERING and COMPLETING protect the shared payload. Never invoke
+user callbacks or destructors while holding either state. Clone the
+incoming waker before claiming the slot. Move a displaced waker out
+of the slot and release the claim before invoking or dropping it.
+
+For an attached reader, the driver prepares the result and publishes
+READY on release before invoking the waiter. The reader can release
+into DETACHED even during completion without touching the payload.
+If the driver observes DETACHED, it is the last owner and can free
+the allocation without publishing READY. Only the last owner, after
+acquiring the other's release, may reconstruct the original Box.
+Both views preserve the pinned job's layout and drop glue. Direct
 detached work has no join state or completion waiter.
 
 Workers register a bit before their final full search. A global
@@ -152,6 +221,39 @@ submission and completion time from the same start. Check each case
 independently. Detached cases end when all stores are observed. Joined
 cases read each handle. The yield and self-wake cases count the initial
 poll and the final poll in the total per job.
+
+Cover the following invariants with focused tests.
+
+- Record the address of a `!Unpin` future at its first poll. Check it
+  on subsequent polls and in `Drop` after handoff to another worker,
+  including cancellation while suspended.
+- On one worker, queue a background child and a global submission
+  alongside a recursive chain of foreground children. Verify that
+  both run at their probe opportunities while the chain continues.
+- With no Fresh backlog and a 5 ms allowance, check that self-wakes
+  just below, at and just above 500 µs continue the Fresh turn. End
+  the turn at 1.25 ms. Separately check demotion at equality with
+  the live allowance under queue pressure.
+- Accumulate a Long period across multiple residents. At expiry,
+  check successful replacement, a partial rank, a failed claim,
+  completion and suspension. In every case the next period starts
+  at zero. Only a successful exchange sends the running task back
+  to the FIFO.
+
+Evaluate scheduling policy separately from fixed-work throughput.
+Following [RFC 0001](0001-project-direction.md) and
+[RFC 0005](0005-scheduler-evaluation.md), replay the same open-loop
+arrivals on the live executor across repeated release runs. Use a
+common observation interval for all classes, including drain. Record
+the revision, hardware, toolchain, build flags, worker count, workload,
+offered and accepted counts, completions, CPU use and memory use.
+
+| Workload | Measurements |
+| --- | --- |
+| Inject Fresh bursts during sustained Long service, both evenly distributed and concentrated on one worker. | Report p50 and p99 from intended arrival to first poll, including submission delay. Compare with the same bursts on an idle pool. |
+| Keep all three classes runnable with more Long tasks than rank slots. | Report each class's share of total charged poll time and longest gap without service while runnable. Also report the longest ready-to-poll delay for an individual Long task, including time in the FIFO. |
+| Abruptly change the Short service-time distribution at a fixed arrival rate. | Measure time for the learned allowance to settle after the change. State the target range and required time in range before the run. Report the fraction of tasks entering Short that demote to Long in each phase. |
+| Wake suspended tasks from another thread with workers idle and under load. | Report p50 and p99 from the first wake in each coalesced group to the next poll, and resumed tasks per second. |
 
 ## Drawbacks
 
