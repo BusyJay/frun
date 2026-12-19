@@ -86,6 +86,8 @@ impl<T> Packet<T> {
 }
 
 struct Grid {
+    // A rebuild invalidates the old cell of an outstanding offer.
+    offered: bool,
     shift: u32,
     origin: i128,
     ready: u64,
@@ -99,6 +101,7 @@ struct Grid {
 impl Grid {
     fn new() -> Self {
         Self {
+            offered: false,
             shift: SHIFT,
             origin: 0,
             ready: 0,
@@ -110,7 +113,7 @@ impl Grid {
         }
     }
 
-    fn add(&mut self, id: usize, time: Service) -> bool {
+    fn add(&mut self, id: usize, time: Service, front: bool) -> bool {
         let v = (time.v >> self.shift) - self.origin;
         let d = (time.d >> self.shift) - self.origin;
         // No modulo aliasing. An overrun or an arbitrary slice may
@@ -131,7 +134,11 @@ impl Grid {
             self.next[id] = self.next[*tail as usize];
             self.next[*tail as usize] = id as u8;
         }
-        *tail = id as u8;
+        // In a circular queue, inserting after the tail without moving
+        // it restores the old head ahead of any intervening arrivals.
+        if *tail == NIL || !front {
+            *tail = id as u8;
+        }
         true
     }
 
@@ -179,6 +186,7 @@ impl Grid {
 // CAP is the sentinel for an insertion-order list. Rebuilding in slot
 // order would reorder tied tasks whenever a lower slot had been reused.
 struct Order {
+    offered_prev: u8,
     next: [u8; CAP + 1],
     prev: [u8; CAP + 1],
 }
@@ -186,6 +194,7 @@ struct Order {
 impl Order {
     fn new() -> Self {
         Self {
+            offered_prev: CAP as u8,
             next: [CAP as u8; CAP + 1],
             prev: [CAP as u8; CAP + 1],
         }
@@ -196,12 +205,21 @@ impl Order {
         self.prev[b] = a as u8;
     }
 
+    fn insert_after(&mut self, prev: usize, id: usize) {
+        self.link(id, self.next[prev] as usize);
+        self.link(prev, id);
+    }
+
     fn push(&mut self, id: usize) {
-        self.link(self.prev[CAP] as usize, id);
-        self.link(id, CAP);
+        self.insert_after(self.prev[CAP] as usize, id);
     }
 
     fn remove(&mut self, id: usize) {
+        // The predecessor can leave and its slot can be reused while
+        // the offer is outstanding.
+        if self.offered_prev as usize == id {
+            self.offered_prev = self.prev[id];
+        }
         self.link(self.prev[id] as usize, self.next[id] as usize);
     }
 
@@ -222,7 +240,6 @@ struct ServiceClock {
     unserved: u128,
     protect_imports: bool,
     offered_unserved: bool,
-    offered_prev: u8,
     lag_limit: u64,
     fraction: u32,
     adaptive: Option<Box<LagWindow>>,
@@ -261,6 +278,12 @@ impl LagWindow {
             self.polls = 0;
         }
     }
+}
+
+enum Placement {
+    Local,
+    Import,
+    Restore,
 }
 
 pub(super) struct Rank<T> {
@@ -343,7 +366,6 @@ impl<T> Rank<T> {
             unserved: 0,
             protect_imports: false,
             offered_unserved: false,
-            offered_prev: CAP as u8,
             lag_limit: initial.as_nanos() as u64,
             adaptive: (min != max).then(|| {
                 Box::new(LagWindow {
@@ -383,7 +405,7 @@ impl<T> Rank<T> {
 
     pub fn admit(&mut self, mut entry: Entry<T>) {
         self.import(&mut entry.time);
-        self.insert_with_status(entry, true);
+        self.place(entry, Placement::Import);
     }
 
     // Sole worker only. With peers, dispatch may also need to expose
@@ -423,10 +445,10 @@ impl<T> Rank<T> {
 
     // Local continuations retain absolute service. Imports use admit.
     pub fn insert(&mut self, entry: Entry<T>) {
-        self.insert_with_status(entry, false);
+        self.place(entry, Placement::Local);
     }
 
-    fn insert_with_status(&mut self, entry: Entry<T>, unserved: bool) {
+    fn place(&mut self, entry: Entry<T>, placement: Placement) {
         let id = self.occupied.trailing_ones() as usize;
         assert!(id < CAP);
         if let Some(clock) = &mut self.clock
@@ -434,6 +456,11 @@ impl<T> Rank<T> {
         {
             // Only occupied bits matter. Overwrite on every slot reuse.
             let bit = 1u128 << id;
+            let unserved = match placement {
+                Placement::Local => false,
+                Placement::Import => true,
+                Placement::Restore => clock.offered_unserved,
+            };
             if unserved {
                 clock.unserved |= bit;
             } else {
@@ -455,11 +482,24 @@ impl<T> Rank<T> {
         self.len += 1;
         self.occupied |= 1 << id;
         self.sum += entry.time.v;
-        if self.indexed && !self.grid.add(id, entry.time) {
-            self.indexed = false
+        let restore = matches!(placement, Placement::Restore);
+        if restore {
+            self.order
+                .insert_after(self.order.offered_prev as usize, id);
+        } else {
+            self.order.push(id);
         }
-        self.order.push(id);
+        let time = entry.time;
         self.slots[id] = Some(entry);
+        if self.indexed {
+            if restore && !self.grid.offered {
+                // Bins changed during the offer. Rebuild from rank order
+                // since previously distinct keys may now share a cell.
+                self.rebuild();
+            } else if !self.grid.add(id, time, restore) {
+                self.indexed = false;
+            }
+        }
     }
 
     // One cell covers at most 16 bins between service and deadline.
@@ -487,10 +527,10 @@ impl<T> Rank<T> {
             .map(|i| self.slots[i].as_ref().unwrap().time.v >> self.grid.shift)
             .min()
             .unwrap();
-        self.indexed = self
-            .order
-            .ids()
-            .all(|i| self.grid.add(i, self.slots[i].as_ref().unwrap().time));
+        self.indexed = self.order.ids().all(|i| {
+            self.grid
+                .add(i, self.slots[i].as_ref().unwrap().time, false)
+        });
         if !self.indexed {
             self.cooldown = 16
         }
@@ -521,7 +561,6 @@ impl<T> Rank<T> {
                 // At most one outstanding offer per clock rank.
                 // Only its owner can restore it. A thief polls directly.
                 clock.offered_unserved = clock.unserved & (1 << id) != 0;
-                clock.offered_prev = self.order.prev[id];
             } else {
                 clock.jump_to(&mut self.base, next.0);
             }
@@ -529,6 +568,10 @@ impl<T> Rank<T> {
         } else {
             self.select_mean()
         };
+        if offer {
+            self.order.offered_prev = self.order.prev[id];
+            self.grid.offered = self.indexed;
+        }
         self.remove(id)
     }
 
@@ -564,13 +607,6 @@ impl<T> Rank<T> {
 
     fn remove(&mut self, id: usize) -> Option<Entry<T>> {
         let slot = self.slots[id].take().unwrap();
-        // Keep the insertion point valid if its predecessor leaves
-        // before the offer returns and another task reuses that slot.
-        if let Some(clock) = &mut self.clock
-            && clock.offered_prev as usize == id
-        {
-            clock.offered_prev = self.order.prev[id];
-        }
         self.order.remove(id);
         self.len -= 1;
         self.occupied &= !(1 << id);
@@ -623,6 +659,8 @@ impl<T> Rank<T> {
         Some(outgoing)
     }
 
+    // Only the most recent export can be restored. Exporting again
+    // commits any earlier transfer to the public queue.
     pub fn export(&mut self) -> Option<Entry<T>> {
         // Only dispatch can skip idle virtual time on a service clock.
         let mut entry = self.take_for(true)?;
@@ -633,19 +671,7 @@ impl<T> Rank<T> {
     // An unclaimed offer received no service. Restore its position
     // even if a requeued task took its slot in the meantime.
     pub fn restore_offer(&mut self, entry: Entry<T>) {
-        let unserved = self.clock.as_ref().is_some_and(|p| p.offered_unserved);
-        self.insert_with_status(entry, unserved);
-        let prev = match &self.clock {
-            Some(clock) => clock.offered_prev as usize,
-            None if self.fifo => CAP,
-            None => return,
-        };
-        let id = self.order.prev[CAP] as usize;
-        if self.order.prev[id] as usize != prev {
-            self.order.remove(id);
-            self.order.link(id, self.order.next[prev] as usize);
-            self.order.link(prev, id);
-        }
+        self.place(entry, Placement::Restore);
     }
 
     pub fn reference(&self) -> i128 {
@@ -1140,6 +1166,59 @@ mod tests {
     }
 
     #[test]
+    fn mean_rank_restores_unclaimed_ties_in_scan_and_grid() {
+        for len in [2, CROSSOVER + 1, CAP - 1] {
+            let mut rank = Rank::new(false);
+            for id in 0..len {
+                rank.insert(entry(id, 40, 8));
+            }
+            let mut offer = rank.export().unwrap();
+            assert_eq!(offer.value, 0);
+            assert_eq!(rank.indexed, len > CROSSOVER);
+            // The returning packet must precede even a new equal-key
+            // entry that reused its slot while the offer was out.
+            offer.time.shift(rank.reference());
+            rank.insert(entry(len, 40, 8));
+            rank.restore_offer(offer);
+            for expected in 0..=len {
+                assert_eq!(rank.take().unwrap().value, expected, "len={len}");
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_offer_returns_to_the_front_of_its_cell() {
+        let mut rank = Rank::new(false);
+        for id in 0..CAP {
+            rank.insert(entry(id, 0, 1));
+        }
+        let offer = rank.export().unwrap();
+        assert!(rank.indexed);
+        rank.restore_offer(offer);
+        assert!(rank.indexed);
+        assert_eq!(rank.take().unwrap().value, 0);
+    }
+
+    #[test]
+    fn restored_offer_obeys_rank_order_after_cells_merge() {
+        let mut rank = Rank::new(false);
+        for id in 0..CAP {
+            rank.insert(entry(id, 0, if id == 2 { 1 } else { 2048 }));
+        }
+        let offer = rank.export().unwrap();
+        assert_eq!(offer.value, 2);
+        // Rebuild with a coarser grid while the offer is out. Task 2
+        // used to head its own cell, but now shares one with task 1.
+        rank.scale(1_000_000);
+        assert_eq!(rank.take().unwrap().value, 0);
+        assert!(rank.indexed);
+        rank.restore_offer(offer);
+        for expected in [1, 2, 3] {
+            assert_eq!(rank.take().unwrap().value, expected);
+        }
+    }
+
+    #[test]
     fn fifo_offer_keeps_its_position_when_unclaimed() {
         let mut rank = Rank::new(true);
         for id in 0..CAP {
@@ -1291,11 +1370,11 @@ mod tests {
     #[test]
     fn retreat_revokes_a_previously_eligible_deadline() {
         let mut grid = Grid::new();
-        assert!(grid.add(0, entry(0, 0, 8192).time));
+        assert!(grid.add(0, entry(0, 0, 8192).time, false));
         let fast = entry(1, 2048, 2048).time;
-        assert!(grid.add(1, fast));
+        assert!(grid.add(1, fast, false));
         assert_eq!(grid.take(3072), 1);
-        assert!(grid.add(1, fast));
+        assert!(grid.add(1, fast, false));
         assert_eq!(grid.take(1024), 0);
         assert_eq!(grid.take(2048), 1);
     }
