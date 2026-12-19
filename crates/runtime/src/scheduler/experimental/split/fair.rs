@@ -215,15 +215,28 @@ impl Fair {
         Some(item.unpack())
     }
 
-    pub(super) fn reclaim(&mut self, worker: &mut Worker<'_>) {
-        let rank = worker.private.as_mut().unwrap();
+    fn reclaim(&mut self, rank: &mut Rank<Runnable>, public: &mut WorkerQueues<'_, Packet>) {
         if let Some(origin) = self.offered_at.take()
-            && let Some(packet) = worker.public.pop_local()
+            && let Some(packet) = public.pop_local()
         {
             let mut item = packet.unpack();
             item.time.shift(origin);
             rank.restore_offer(item);
         }
+    }
+
+    pub(super) fn full_for_exchange(
+        &mut self,
+        rank: &mut Rank<Runnable>,
+        public: &mut WorkerQueues<'_, Packet>,
+    ) -> bool {
+        // A peer may have claimed the offer during the poll. Charge it
+        // for that turn, but reconcile before removing a FIFO replacement.
+        if self.waiting(rank.len()) + 1 < self.capacity {
+            return false;
+        }
+        self.reclaim(rank, public);
+        rank.len() + 1 >= self.capacity
     }
 
     pub(super) fn next_short(
@@ -232,8 +245,8 @@ impl Fair {
         fifo: &mut Fifo<'_>,
         full_search: bool,
     ) -> Steal<Ready> {
-        self.reclaim(worker);
         let rank = worker.private.as_mut().unwrap();
+        self.reclaim(rank, &mut worker.public);
         if let Some(three) = &fifo.shared.three {
             return self.next_three(worker, fifo, three, full_search);
         }
@@ -441,7 +454,10 @@ mod tests {
             if stolen {
                 assert!(matches!(peer.steal(), Steal::Success(_)));
             }
-            fair.reclaim(&mut worker);
+            assert_eq!(
+                fair.full_for_exchange(worker.private.as_mut().unwrap(), &mut worker.public),
+                !stolen
+            );
             let restored = worker
                 .private
                 .as_mut()

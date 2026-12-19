@@ -15,17 +15,10 @@ mod controls;
 mod join;
 mod parking;
 mod rank;
-#[cfg_attr(
-    test,
-    allow(dead_code, reason = "Class scheduling follows in the worker loop")
-)]
 mod split;
 mod task;
-#[cfg_attr(
-    test,
-    allow(dead_code, reason = "Class scheduling follows in the worker loop")
-)]
 mod tuning;
+pub use split::{ExchangeConfig, FairShortConfig, ShortAdmission, ShortOrder, ThreeClassTuning};
 pub use tuning::{Budget, ShortTurn, TuningSnapshot, TwoClassConfig};
 
 use super::{
@@ -36,6 +29,7 @@ use crossbeam_utils::CachePadded;
 pub use join::{Join, JoinError};
 use parking::Parking;
 use rank::{CAP, Rank};
+use split::ExchangePolicy;
 use std::{
     collections::{HashMap, VecDeque},
     future::{Future, poll_fn},
@@ -101,17 +95,54 @@ pub struct Spawner(Arc<[Weak<Submission>; SUBMITTERS]>);
 
 enum Admission {
     Default,
+    Local(split::End),
+    Long,
     Slice(Duration),
 }
 
 impl Spawner {
-    /// Submit a future with the default service slice.
+    /// Submit a future with the default service slice. In a two-class
+    /// pool this enters the global Short FIFO. Three-class pools use Fresh.
     pub fn spawn<F>(&self, future: F) -> Result<Join<F::Output>, Closed>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
         self.spawn_at(future, Admission::Default)
+    }
+
+    /// Submit known long-running work directly to Long in a two-class
+    /// or three-class pool. The task remains Long across wakes and still needs to yield.
+    /// Other policies use ordinary submission.
+    pub fn spawn_long<F>(&self, future: F) -> Result<Join<F::Output>, Closed>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.spawn_at(future, Admission::Long)
+    }
+
+    /// Prefer the next local Short (two-class) or Fresh (three-class)
+    /// slot. Consecutive foreground submissions run newest first locally.
+    /// Falls back to ordinary spawn when local placement is unavailable.
+    /// The hint only affects initial placement and cannot preempt a poll.
+    pub fn spawn_foreground<F>(&self, future: F) -> Result<Join<F::Output>, Closed>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.spawn_at(future, Admission::Local(split::End::Foreground))
+    }
+
+    /// Place a child behind existing local Short (two-class) or Fresh
+    /// (three-class) work. A peer may steal it immediately. Falls back to
+    /// ordinary spawn when local placement is unavailable.
+    pub fn spawn_background<F>(&self, future: F) -> Result<Join<F::Output>, Closed>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.spawn_at(future, Admission::Local(split::End::Background))
     }
 
     fn spawn_at<F>(&self, future: F, admission: Admission) -> Result<Join<F::Output>, Closed>
@@ -149,12 +180,23 @@ impl Spawner {
         if pool.stopped() {
             return Err(Closed);
         }
+        // Zero is the internal marker for a tunable default request.
         let slice = match admission {
             Admission::Slice(s) => s.max(Duration::from_nanos(1)),
+            _ if pool.short.is_some() => Duration::ZERO,
             _ => SLICE,
         };
         let item = Packet::Fresh(Runnable::new(work), slice);
-        pool.publish_on(submitter.queue, item);
+        if let Some(short) = &pool.short {
+            match admission {
+                // Residency rotation and tuning both use injector zero.
+                Admission::Long => pool.publish_on(0, item),
+                Admission::Local(end) => short.place(pool, item, end),
+                _ => short.put(pool, item),
+            }
+        } else {
+            pool.publish_on(submitter.queue, item);
+        }
         Ok(())
     }
 }
@@ -187,21 +229,78 @@ pub struct Executor {
 }
 
 impl Executor {
+    fn exchanging(
+        workers: usize,
+        config: FairShortConfig,
+        tuning: ThreeClassTuning,
+        exchange: ExchangeConfig,
+        lag_limit: Option<Budget>,
+        policy: ExchangePolicy,
+    ) -> io::Result<Self> {
+        if let Some(limit) = lag_limit {
+            limit.lag_bounds()?;
+        }
+        exchange.validate()?;
+        Self::build(
+            workers,
+            Policy::Eevdf,
+            Some(config.settings()?),
+            Some((config.short_capacity, ShortAdmission::default())),
+            Some((
+                ShortOrder::LocalEevdf,
+                tuning,
+                Some(split::ExchangeSettings {
+                    config: exchange,
+                    lag_limit,
+                    policy,
+                }),
+            )),
+        )
+    }
+
     /// Latest aggregated estimates. Ordinary policies return None.
     /// With fair Short, `long_request` reports the Short deadline increment.
     pub fn tuning(&self) -> Option<TuningSnapshot> {
         self.shared.short.as_ref().map(|s| s.tuner.snapshot())
     }
 
-    fn build(workers: usize, policy: Policy) -> io::Result<Self> {
+    fn build(
+        workers: usize,
+        policy: Policy,
+        config: Option<TwoClassConfig>,
+        fair: Option<(usize, ShortAdmission)>,
+        three: Option<(
+            ShortOrder,
+            ThreeClassTuning,
+            Option<split::ExchangeSettings>,
+        )>,
+    ) -> io::Result<Self> {
         if workers == 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "zero workers"));
         }
         let (locals, peers): (Vec<_>, Vec<_>) = (0..workers)
             .map(|_| LocalQueue::new(CAP).expect("valid local capacity"))
             .unzip();
+        let (shorts, mut short) = split::lanes(config, workers);
+        let mut longs = Vec::new();
+        if let Some((order, tuning, exchange)) = three {
+            let short = short.as_mut().unwrap();
+            if tuning.guard_allowance {
+                short.tuner.guard_allowance();
+            }
+            let mut queues = split::Continuations::new(order, tuning);
+            if let Some(config) = exchange {
+                queues.exchange = Some(config);
+                for _ in 0..workers {
+                    let (owner, peer) = LocalQueue::new(2).unwrap();
+                    longs.push(owner);
+                    queues.long_peers.push(peer);
+                }
+            }
+            short.three = Some(queues);
+        }
         let shared = Arc::new(Shared {
-            short: None,
+            short,
             // Limit the cost of initializing a block on a live submission.
             global: (0..workers.min(INJECTORS))
                 .map(|_| GlobalQueue::with_block_size(256).expect("valid injector block size"))
@@ -232,11 +331,13 @@ impl Executor {
             shared,
             threads: Vec::new(),
         };
-        for (i, local) in locals.into_iter().enumerate() {
+        let mut longs = longs.into_iter();
+        for (i, (local, short)) in locals.into_iter().zip(shorts).enumerate() {
+            let long = longs.next();
             let shared = pool.shared.clone();
             let worker = thread::Builder::new()
                 .name(format!("frun-{i}"))
-                .spawn(move || Worker::run(&shared, i, local, policy))?;
+                .spawn(move || Worker::run(&shared, i, local, policy, short, long, fair))?;
             pool.threads.push(worker);
         }
         Ok(pool)
@@ -424,7 +525,15 @@ struct Worker<'a> {
 }
 
 impl<'a> Worker<'a> {
-    fn run(pool: &'a Arc<Shared>, id: usize, local: LocalQueue<Packet>, policy: Policy) {
+    fn run(
+        pool: &'a Arc<Shared>,
+        id: usize,
+        local: LocalQueue<Packet>,
+        policy: Policy,
+        short: Option<LocalQueue<Packet>>,
+        long: Option<LocalQueue<Packet>>,
+        fair: Option<(usize, ShortAdmission)>,
+    ) {
         pool.parking.attach(id);
         let home = id % pool.global.len();
         let mut worker = Self {
@@ -440,6 +549,9 @@ impl<'a> Worker<'a> {
             revealed: false,
             offered: false,
         };
+        if let Some(local) = short {
+            return split::run(worker, local, long, fair);
+        }
         let mut first = task::FirstPoll::default();
         let mut clock = clock::Clock::new();
         let mut probe = WakeProbe::default();

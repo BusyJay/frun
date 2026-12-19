@@ -12,6 +12,53 @@ fn test_pools(n: usize) -> impl Iterator<Item = Executor> {
     [Policy::Local, Policy::Fifo, Policy::Eevdf]
         .into_iter()
         .map(move |policy| Executor::new(n, policy).unwrap())
+        .chain([1, 50_000_000].into_iter().map(move |ns| {
+            Executor::two_class(
+                n,
+                TwoClassConfig {
+                    short_allowance: Budget::Fixed(Duration::from_nanos(ns)),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        }))
+        .chain([1, 50_000_000].into_iter().map(move |ns| {
+            Executor::fair_short(
+                n,
+                FairShortConfig {
+                    short_allowance: Budget::Fixed(Duration::from_nanos(ns)),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        }))
+        .chain([1, 50_000_000].into_iter().map(move |ns| {
+            Executor::fair_short_with_admission(
+                n,
+                FairShortConfig {
+                    short_allowance: Budget::Fixed(Duration::from_nanos(ns)),
+                    short_capacity: 2,
+                    short_turn: ShortTurn::Polls(1),
+                    ..Default::default()
+                },
+                ShortAdmission {
+                    adaptive_turn: true,
+                    reserve: true,
+                },
+            )
+            .unwrap()
+        }))
+        .chain(std::iter::once_with(move || {
+            Executor::three_class_with_short_wait(
+                n,
+                Default::default(),
+                ThreeClassTuning::ALL,
+                Default::default(),
+                Budget::Fixed(Duration::from_micros(250)),
+                Duration::from_millis(10),
+            )
+            .unwrap()
+        }))
 }
 
 fn recv<T>(rx: &Receiver<T>) -> T {
@@ -393,6 +440,67 @@ fn ticket_exhaustion_does_not_strand_a_local_refill() {
     }
 }
 
+fn check_adaptive_fresh_turn(depth: usize, ns: i128, budget: i128) {
+    let pool = Executor::exchanging(
+        1,
+        FairShortConfig::default(),
+        ThreeClassTuning::ALL,
+        ExchangeConfig {
+            short_interval: Duration::from_nanos(1),
+            ..ExchangeConfig::default()
+        },
+        Some(Budget::Fixed(Duration::from_micros(250))),
+        split::ExchangePolicy::Adaptive,
+    )
+    .unwrap();
+    let s = pool.spawner();
+    let (tx, rx) = mpsc::channel();
+    pool.spawner()
+        .spawn_detached(async move {
+            // One worker keeps the Fresh backlog fixed until the first yield.
+            for _ in 0..depth {
+                s.spawn_detached(async {}).unwrap();
+            }
+            // Long wins the next dispatch without adding to Fresh depth.
+            let other = tx.clone();
+            drop(
+                s.spawn_long(async move { other.send("long").unwrap() })
+                    .unwrap(),
+            );
+            task::POLL_SERVICE_NS.set(Some(ns));
+            yield_now().await;
+            tx.send("resume").unwrap();
+        })
+        .unwrap();
+    let expected = if ns < budget {
+        ["resume", "long"]
+    } else {
+        ["long", "resume"]
+    };
+    assert_eq!(
+        [recv(&rx), recv(&rx)],
+        expected,
+        "depth {depth}, first poll: {ns} ns"
+    );
+}
+
+#[test]
+fn adaptive_fresh_counts_the_first_poll_against_its_own_budget() {
+    for ns in [499_000, 500_000, 501_000, 1_249_999, 1_250_000] {
+        check_adaptive_fresh_turn(0, ns, 1_250_000);
+    }
+}
+
+#[test]
+fn adaptive_fresh_preserves_the_one_microsecond_floor_under_pressure() {
+    // The generic turn limit drops below 1 µs at depth 4,000.
+    for ns in [498, 499, 999, 1_000] {
+        check_adaptive_fresh_turn(8_000, ns, 1_000);
+    }
+    check_adaptive_fresh_turn(3_999, 750, 1_000);
+    check_adaptive_fresh_turn(4_000, 999, 1_000);
+}
+
 #[test]
 fn hot_self_wake_does_not_block_new_arrivals() {
     let pool = Executor::new(1, Policy::Eevdf).unwrap();
@@ -452,6 +560,17 @@ fn multiple_workers_and_overflow_preserve_every_continuation() {
 #[test]
 fn idle_peer_can_steal_from_a_busy_private_set() {
     check_steal(Executor::new(2, Policy::Eevdf).unwrap());
+    check_steal(
+        Executor::fair_short(
+            2,
+            FairShortConfig {
+                short_allowance: Budget::Fixed(Duration::from_secs(30)),
+                short_turn: ShortTurn::Polls(1),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
 }
 
 fn check_steal(pool: Executor) {
@@ -496,6 +615,9 @@ fn check_steal(pool: Executor) {
     }
     release.send(()).unwrap();
     assert!(recv(&ready) < BATCH);
+    // More stolen tasks may report before shutdown. Keep ready alive
+    // until the last worker has returned from its poll.
+    drop(pool);
 }
 
 #[test]
@@ -879,3 +1001,138 @@ fn stale_single_source_hint_cannot_hide_work_from_a_busy_worker() {
     // reclaimed at the halfway check on the next rotation.
     assert!(observed <= BATCH + BATCH / 2, "ran after {observed} polls");
 }
+
+#[test]
+fn sleeping_short_task_observes_recalibration_on_resume() {
+    let pool = Executor::two_class(
+        1,
+        TwoClassConfig {
+            short_allowance: Budget::Auto {
+                initial: Duration::from_secs(2),
+                min: Duration::from_micros(1),
+                max: Duration::from_secs(2),
+            },
+            samples: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (tx, rx) = mpsc::channel();
+    pool.spawner()
+        .spawn_detached(poll_fn(move |cx| {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(2) {
+                std::hint::spin_loop();
+            }
+            tx.send(cx.waker().clone()).unwrap();
+            Poll::Pending
+        }))
+        .unwrap();
+    let wake = recv(&rx);
+    // A tiny completion on the same worker calibrates the pool while
+    // the first task sleeps. No additional service is charged for sleep.
+    pool.spawner().spawn_detached(async {}).unwrap();
+    let deadline = Instant::now() + WAIT;
+    while pool.tuning().unwrap().completions == 0 {
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    let s = pool.tuning().unwrap();
+    assert_eq!(s.demotions, 0);
+    assert!(s.short_allowance < Duration::from_millis(2));
+    wake.wake();
+    let _wake = recv(&rx);
+    // Wait for the second poll's counters to be flushed on this worker.
+    pool.spawner().spawn_detached(async {}).unwrap();
+    while pool.tuning().unwrap().completions < 2 {
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    assert_eq!(pool.tuning().unwrap().demotions, 1);
+}
+
+#[test]
+fn learning_preserves_lifetime_after_demotion_and_external_wake() {
+    let config = TwoClassConfig {
+        short_allowance: Budget::Auto {
+            initial: Duration::from_nanos(1),
+            min: Duration::from_nanos(1),
+            max: Duration::from_millis(4),
+        },
+        samples: 1,
+        ..Default::default()
+    };
+    let pool = Executor::two_class(1, config).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let mut first = true;
+    pool.spawner()
+        .spawn_detached(poll_fn(move |cx| {
+            // Use a lower bound, allowing preemption and slow test machines.
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_micros(600) {
+                std::hint::spin_loop()
+            }
+            if std::mem::take(&mut first) {
+                tx.send(Some(cx.waker().clone())).unwrap();
+                Poll::Pending
+            } else {
+                tx.send(None).unwrap();
+                Poll::Ready(())
+            }
+        }))
+        .unwrap();
+    let wake = recv(&rx).unwrap();
+    wait_for_park(&pool);
+    wake.wake();
+    assert!(recv(&rx).is_none());
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let s = pool.tuning().unwrap();
+        if s.completions == 1 {
+            assert_eq!((s.demotions, s.recalibrations, s.reached[20]), (1, 1, 1));
+            assert!(s.short_allowance > Duration::from_millis(1));
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+}
+
+#[test]
+fn every_waiting_id_can_replace_a_resident() {
+    for workers in [1, 4] {
+        let count = workers * CAP * 2 + 1;
+        let pool = Executor::two_class(
+            workers,
+            TwoClassConfig {
+                short_allowance: Budget::Fixed(Duration::from_nanos(1)),
+                long_residency: Budget::Fixed(Duration::from_micros(16)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (tx, rx) = mpsc::channel();
+        for id in 0..count {
+            let tx = tx.clone();
+            let mut polls = 0;
+            pool.spawner()
+                .spawn_detached(poll_fn(move |cx| {
+                    polls += 1;
+                    if polls == 2 {
+                        tx.send(id).unwrap();
+                    }
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }))
+                .unwrap();
+        }
+        let mut seen = vec![false; count];
+        for _ in 0..count {
+            assert!(!std::mem::replace(&mut seen[recv(&rx)], true));
+        }
+    }
+}
+
+mod admission;
+mod fair;
+mod placement;
