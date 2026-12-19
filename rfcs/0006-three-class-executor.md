@@ -23,10 +23,13 @@ task that sleeps for a second can still be cheap to run.
 
 ## Guide-level explanation
 
-Enable `experimental` on `frun`. Keep the pool alive while using its
-cloneable, non-owning spawner. Call `spawn` for a joinable job,
-`spawn_detached` for a job without a result or `spawn_long` to bypass
-initial classification. Foreground and background hints can place a
+Enable `experimental` on `frun`. `Executor::adaptive(workers)` takes a
+positive `usize` and returns `io::Result<Executor>`. The constructor
+rejects zero with `io::ErrorKind::InvalidInput` before starting workers.
+Keep the pool alive while using its cloneable, non-owning spawner.
+Call `spawn` for a joinable job, `spawn_detached` for a job without
+a result or `spawn_long` to bypass initial classification.
+Foreground and background hints can place a
 child at either end of the worker's deque. They fall back to ordinary
 submission off-pool or when the local queue cannot accept the job.
 
@@ -227,12 +230,13 @@ if competing and not variable:
 period = max(16 µs, 8 ms / divisor)
 ```
 
-For consecutive Long polls, use the period and sample countdown at
-dispatch. Set `remaining` to the period minus the Long service
-accumulated in this period. At the first self-wake, compute the two
-bounds for the entire turn, including the first poll.
+For consecutive Long polls, use the period, accumulated Long service
+and sample countdown at dispatch. Subtract service with saturation
+at zero so an exhausted budget cannot wrap. At the first self-wake,
+compute both bounds for the entire turn, including the first poll.
 
 ```text
+remaining = period.saturating_sub(accumulated)
 time_limit = max(1 ns, min(period / 4, 125 µs, remaining, countdown))
 cost = clamp(estimate, ceil(first_poll / 2), first_poll + first_poll / 4)
 poll_limit = clamp(ceil(time_limit / cost), 1, 16)
@@ -305,6 +309,8 @@ poll and the final poll in the total per job.
 
 Cover the following invariants with focused tests.
 
+- Verify that `Executor::adaptive(0)` returns an error of kind
+  `io::ErrorKind::InvalidInput` and a one-worker pool can run a job.
 - Race submission with shutdown. Verify that rejected work is never
   polled and is dropped once. Check cancellation before the first poll
   and during suspension. A panic or cancellation must resolve a
@@ -324,7 +330,8 @@ Cover the following invariants with focused tests.
   check successful replacement, a partial rank, a failed claim,
   completion and suspension. In every case the next period starts
   at zero. Only a successful exchange sends the running task back
-  to the FIFO.
+  to the FIFO. Check that service at or above the period leaves
+  zero remaining time and permits no immediate repoll.
 - Check Short scaling across groups of eight, including a sampled cap
   below 80 µs. Import debt into an empty rank and a rank with no
   eligible resident. Check immediate dispatch and the clock jump.
