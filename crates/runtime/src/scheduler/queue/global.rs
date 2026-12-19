@@ -34,11 +34,12 @@ use visitors::Visitors;
 // Experimental parking can skip writing an empty idle word. Order
 // the reservation and the final check that can report an empty queue
 // with the idle scan and registration in experimental::parking.
-const TICKET_ORDER: std::sync::atomic::Ordering = if cfg!(feature = "experimental") {
-    SeqCst
-} else {
-    Relaxed
-};
+pub(in crate::scheduler) const TICKET_ORDER: std::sync::atomic::Ordering =
+    if cfg!(feature = "experimental") {
+        SeqCst
+    } else {
+        Relaxed
+    };
 
 const LIMIT: usize = isize::MAX as usize;
 
