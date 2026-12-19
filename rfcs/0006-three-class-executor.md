@@ -38,6 +38,13 @@ the job running. A panic or cancellation resolves a retained join with
 cancels unfinished work. Dropping it on a worker avoids joining the
 worker or blocking on a sibling.
 
+A spawner may outlive its pool. All spawn methods consume the future.
+If the spawner cannot acquire a live submitter or observes a closed
+pool, it drops the future without polling it and returns `Err(Closed)`.
+A submission that passes the open check can return `Ok` even if
+shutdown races with publication. Shutdown may cancel accepted work
+before its first poll. A retained join then resolves to `Err(JoinError)`.
+
 ## Reference-level explanation
 
 ### Admission and service
@@ -125,27 +132,64 @@ only the pressure adjustment, so a lower learned allowance still
 wins. If `cumulative_service >= allowance`, end the turn and move the
 pending task to Long with fresh virtual keys.
 
-At the first Short yield, scale the turn by queue depth. When Fresh
-is empty a floor of up to 80 µs amortizes dispatch. A worker that spent
-at least an eighth of its previous sample on Fresh with eight or more
-waiting continuations also caps the next Short turns to 1 ms divided
-by Short depth, with a 12 µs floor.
+### Short turn budget
+
+Use these worker-local estimates at each sample and first yield.
+Count only waiting jobs. Exclude the running job and other workers'
+local queues. Count an outstanding Short offer once until the owner
+reconciles it, even if another worker has already claimed it.
+
+```text
+F = local_fresh + ceil(global_fresh / workers)
+S = queued_short_residents + outstanding_short_offer
+    + ceil(global_short / workers)
+```
+
+Close a sample at the first turn boundary with at least 2 ms of
+worker service. If Fresh used at least one eighth of that service
+and `S >= 8`, cap subsequent Short turns at `max(12 µs, 1 ms / S)`
+using the sampled depth. Clear the cap otherwise. At dispatch, start
+with the smaller of 500 µs and any sampled cap. Call this limit `C`.
+
+If the first poll consumes `C`, end the turn. Otherwise, on the
+first immediate self-wake, measure `F` and `S` again. Use integer
+division in nanoseconds, rounding down unless marked otherwise.
+
+```text
+scaled = C / (1 + floor(S / 8))
+budget = max(1 ns, scaled)
+if F == 0:
+    budget = max(budget, min(80 µs, C))
+```
+
+Keep this budget for the whole turn, including the first poll.
+Stop when charged service reaches it or the lifetime allowance
+requires demotion, whichever comes first.
+
+### Rank selection and exchange
 
 Each worker admits up to eight Short and four Long continuations.
-Within a class use equal-weight earliest eligible virtual deadline
-first. Virtual time advances by service per resident. The default
-request is 8 µs. Transfer relative credit or debt with a 250 µs bound.
-Keep at most one stealable offer per rank and account for its origin
-on return. Count both the running task and any outstanding offer
-toward capacity. Short checks for exchange after every turn.
+Each rank has its own virtual clock `V`. Advance it by charged poll
+service divided by the resident count. Count the running task and
+at most one outstanding stealable offer in both the divisor and the
+capacity. Account for the offer's origin on return.
 
-Each worker accumulates poll service across all its Long tasks.
-Charge the entire turn, including any final poll, at the end of each
-Long turn. When the total reaches or exceeds the current period,
-reset it to zero and allow one exchange attempt. Discard any overshoot
-even if no exchange takes place. Parking also clears the counter.
-A migrating task carries its lifetime service while the rotation
-counter stays with the worker.
+At dispatch, a resident is eligible if its virtual runtime `v <= V`.
+If none is eligible in a nonempty rank, advance `V` to the smallest
+resident `v` before selecting the earliest eligible virtual deadline.
+Break deadline ties by smaller `v`, then rank order. The default
+request is 8 µs. On import, clamp relative credit or debt to ±250 µs
+and shift runtime and deadline together onto the destination clock.
+Even a direct dispatch into an empty rank applies this rule and sets
+`V = max(V, v)` after import. Exporting an offer never advances `V`.
+
+Short checks for exchange after every turn. Each worker accumulates
+poll service across all its Long tasks. At the end of each Long turn,
+charge the entire turn, including any final poll. When the total
+reaches or exceeds the current period, reset it to zero and allow one
+exchange attempt. Discard any overshoot even if no exchange takes
+place. Parking also clears the counter. A migrating task carries its
+lifetime service while the rotation counter stays with the worker.
 
 For either class, exchange only if the just-polled task remains
 runnable in that class, the rank is full and the worker successfully
@@ -155,15 +199,52 @@ keep their places. If the rank has space or the claim fails, retain
 the runnable locally. Completion or suspension leaves a vacancy for
 normal admission and never displaces a peer.
 
-Sample Long pressure every millisecond of Long service. Depth increases
-apply immediately and decreases decay halfway. Divide the 8 ms rotation
-cap by one plus the number of groups of four waiting per worker.
-For three samples after foreground service, use one plus eight times
-the depth unless the 32-poll window detects substantial variability.
-The rotation period has a 16 µs floor. Bound a Long turn by a quarter
-period, 125 µs, the remaining period and the next sample. Estimate its
-poll count from the first poll and a worker-local smoothed Long cost.
-Stop at either bound. These limits can overshoot by one poll.
+### Long pressure and turn budget
+
+Start with an 8 ms period, zero smoothed depth and a sample due.
+If the countdown was zero at dispatch, sample at the end of that
+Long turn before charging it. Only a sample resets the countdown
+to 1 ms. Subtract each Long turn's service from the countdown,
+saturating at zero. Keep accumulated rotation service across changes
+in period.
+
+Each Fresh or Short turn on this worker marks the next three Long
+samples as competing. Further foreground turns refresh that count.
+Track nonoverlapping windows of 32 individual Long poll charges.
+Use the latest complete window until the next one closes. Mark it
+variable if the largest charge is at least twice the smallest.
+Before the first complete window, treat costs as uniform.
+
+At each sample, count only the global Long waiting FIFO. Use integer
+division in nanoseconds and round down unless marked otherwise.
+
+```text
+waiting = ceil(global_long / workers)
+depth = waiting + floor(max(previous_depth - waiting, 0) / 2)
+divisor = 1 + ceil(depth / 4)
+if competing and not variable:
+    divisor = 1 + 8 * depth
+period = max(16 µs, 8 ms / divisor)
+```
+
+For consecutive Long polls, use the period and sample countdown at
+dispatch. Set `remaining` to the period minus the Long service
+accumulated in this period. At the first self-wake, compute the two
+bounds for the entire turn, including the first poll.
+
+```text
+time_limit = max(1 ns, min(period / 4, 125 µs, remaining, countdown))
+cost = clamp(estimate, ceil(first_poll / 2), first_poll + first_poll / 4)
+poll_limit = clamp(ceil(time_limit / cost), 1, 16)
+```
+
+With no estimate, use the first poll's charge as the cost. Stop as
+soon as total service reaches the time limit or the poll count reaches
+the count limit. A poll can overshoot the time limit. A zero countdown
+allows just one poll. Initialize the estimate with the first Long
+turn's mean poll cost. After each subsequent Long turn, use seven
+eighths of the old estimate and one eighth of the new mean. Parking
+resets the estimate, pressure samples, poll window and period.
 
 ### Ownership and notification
 
@@ -224,6 +305,11 @@ poll and the final poll in the total per job.
 
 Cover the following invariants with focused tests.
 
+- Race submission with shutdown. Verify that rejected work is never
+  polled and is dropped once. Check cancellation before the first poll
+  and during suspension. A panic or cancellation must resolve a
+  retained join with `Err(JoinError)` exactly once. Check that a worker
+  can execute another job after a task panics.
 - Record the address of a `!Unpin` future at its first poll. Check it
   on subsequent polls and in `Drop` after handoff to another worker,
   including cancellation while suspended.
@@ -239,6 +325,36 @@ Cover the following invariants with focused tests.
   completion and suspension. In every case the next period starts
   at zero. Only a successful exchange sends the running task back
   to the FIFO.
+- Check Short scaling across groups of eight, including a sampled cap
+  below 80 µs. Import debt into an empty rank and a rank with no
+  eligible resident. Check immediate dispatch and the clock jump.
+  Test Long sampling at the 32nd poll, the twofold cost threshold
+  and the end of the third competing sample.
+
+Enable `experimental` for both concurrency checks. Run Loom with
+`RUSTFLAGS="--cfg frun_loom" cargo test -p frun-runtime --release --lib --features experimental`.
+Model waiter replacement and detachment racing with completion, both
+orders of last-owner release, and concurrent wakes racing with a
+pending poll. Check that the payload is destroyed once, a displaced
+waker cannot receive a later notification and coalesced wakes of a
+pending task leave one runnable packet. Race publication with idle
+registration and the final empty check, both with and without a global
+queue ticket. A lone worker must find the work or receive a wake
+before it can stay parked.
+
+Run the corresponding focused tests under
+`cargo +nightly miri test -p frun-runtime --lib --features experimental`
+with multiple seeds, strict provenance and Tree Borrows. Exercise
+the actual pinned storage, erased join owners, waker replacement,
+coalescing and parking handoffs. Use native stress tests for repeated
+publication and shutdown while workers enter and leave sleep.
+
+Test the portable clock on every platform. On Linux x86-64, exercise
+counter qualification, conversion and rejection of discontinuities.
+On AArch64, test `--cfg frun_el0` only where both userspace counter
+reads are permitted. Check conversion and invalid rates. For each
+counter, verify that a failed measurement falls back to `Instant`
+for subsequent polls without repeating the measured poll.
 
 Evaluate scheduling policy separately from fixed-work throughput.
 Following [RFC 0001](0001-project-direction.md) and
