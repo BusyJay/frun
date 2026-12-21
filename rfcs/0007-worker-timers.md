@@ -99,6 +99,24 @@ each due list, flips incoming registrations to the other list, updates
 the minimum and clears the queued bit. The last claim on a sealed list
 must advertise any work that arrived on its replacement during the drain.
 
+One bucket can accept a new registration while a worker drains its old
+list. The letters below identify physical lists. The scan changes only
+which list receives new entries.
+
+```text
+                         List A                 List B
+Before scan              [a]--[b]  active       empty
+Scan seals A             [a]--[b]  draining     empty   active
+Claim a, register c           [b]  draining     [c]     active
+Claim b                  empty                 [c]     active
+                                                |
+                              last claim restores c's visit hint
+```
+
+Between the last two rows, cancelling `b` unlinks it from A while
+cancelling `c` unlinks it from B. Neither operation has to wait for
+the whole bucket to drain.
+
 ### Pinning and cancellation
 
 A sleep is `!Unpin`. Link its inline entry only after pinning and
@@ -115,6 +133,23 @@ store with acquire ordering or take the home lock and detach the entry.
 A claim exports only owned targets. Clone, invoke and destroy user
 wakers outside the lock. A worker may retain one spare reference to its
 own wheel across resets. It retains no registration through that cache.
+
+The following race shows why a wake can outlive a reset. Time runs down.
+
+```text
+Worker claiming the old wait          Owner of the pinned sleep
+----------------------------          --------------------------
+lock the home wheel
+unlink and take the old waker
+publish Fired (release)  -----------> reset observes Fired (acquire)
+unlock                                install the new deadline
+                                      poll and link the new wait
+wake the old target      -----------> poll again, check the new deadline
+```
+
+The worker owns the old wake target at the first arrow. Only the owner
+can reuse the entry. If reset unlinks first, the worker has no old
+entry left to claim.
 
 Shutdown publishes closure, interrupts and joins the clock thread,
 then drains both lists in each bucket. Registration and promotion
