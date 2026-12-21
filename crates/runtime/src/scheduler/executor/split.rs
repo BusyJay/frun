@@ -3,6 +3,7 @@ mod exchange;
 pub use exchange::ExchangeConfig;
 mod fair;
 mod feedback;
+mod retire;
 mod timers;
 use super::super::worker::search_peers;
 use super::*;
@@ -503,6 +504,7 @@ fn drive<const FAIR: bool>(
     let mut balance = Balance::default();
     let mut feedback = Feedback::default();
 
+    let mut retired = retire::Retired::default();
     let mut clock = clock::Clock::new();
     let mut meter = tuning::Meter::new(&shared.tuner);
     let mut fair = fair::Fair::new(capacity, meter.settings.request, admission);
@@ -561,6 +563,7 @@ fn drive<const FAIR: bool>(
         }
         let mut result = balance.pick::<FAIR>(&mut fifo, &mut worker, &mut fair, false);
         if matches!(result, Steal::Empty) {
+            retired.flush(pool);
             pool.parking.register(worker.id);
             if pool.stopped() {
                 pool.parking.withdraw(worker.id);
@@ -796,7 +799,7 @@ fn drive<const FAIR: bool>(
             let Runnable::Resume(task, _) = item.value else {
                 unreachable!()
             };
-            pool.retire(&task);
+            retired.push(pool, task);
             continue;
         }
         if !matches!(outcome, Outcome::Requeue) || pool.stopped() {
@@ -852,6 +855,7 @@ fn drive<const FAIR: bool>(
             rank.insert(item);
         }
     }
+    retired.flush(pool);
     meter.tick(pool, true);
 }
 

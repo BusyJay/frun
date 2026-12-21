@@ -160,6 +160,10 @@ impl Registry {
         )
     }
 
+    pub(super) fn lanes(&self) -> usize {
+        self.0.len()
+    }
+
     pub(super) fn register(&self, pool: &Shared, task: &Task) -> bool {
         let i = task.place(pool);
         let mut lane = self.0[i].lock().unwrap();
@@ -180,6 +184,16 @@ impl Registry {
             .as_mut()
             .map(|dir| dir.unlink(task));
         drop(root);
+    }
+
+    pub(super) fn remove(&self, i: usize, batch: &mut Vec<Task>, out: &mut Vec<Task>) {
+        {
+            let mut lane = self.0[i].lock().unwrap();
+            if let Some(dir) = lane.as_mut() {
+                out.extend(batch.iter().map(|task| dir.unlink(task)));
+            }
+        }
+        batch.clear();
     }
 
     pub(super) fn close(&self) {

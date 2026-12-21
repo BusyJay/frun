@@ -10,6 +10,8 @@
 //! }).unwrap();
 //! rx.recv().unwrap().unwrap();
 //! ```
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod allocator;
 mod wheel;
 use super::{Executor, Shared, Spawner, task::isolate};
 pub use std::time::Instant;
@@ -145,6 +147,8 @@ pub(super) fn worker_id(pool: &Shared) -> Option<usize> {
 }
 
 pub(super) struct Service {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub(super) release: Option<Mutex<()>>,
     pub(super) lanes: Vec<super::CachePadded<super::split::TimerLane>>,
     wheels: Arc<[Arc<Wheel>]>,
     external: std::sync::atomic::AtomicUsize,
@@ -189,6 +193,8 @@ impl Executor {
         };
         signal.thread.set(driver.thread().clone()).unwrap();
         let service = Service {
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            release: allocator::uses_glibc().then(|| Mutex::new(())),
             external: std::sync::atomic::AtomicUsize::new(0),
             lanes: (0..workers)
                 .map(|_| super::CachePadded::new(super::split::TimerLane::default()))

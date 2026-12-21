@@ -9,12 +9,13 @@ description = "Runtime and work-stealing scheduler for frun."
 
 [features]
 trace = []
+custom-allocator = []
 
 [dependencies]
 crossbeam-utils = "0.8"
 frun-sync.workspace = true
 
-[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_env = "gnu")))'.dependencies]
 libc = "0.2"
 
 [target.'cfg(frun_loom)'.dependencies]
