@@ -53,6 +53,22 @@ RFC leaves the runtime scheduling decision open.
   maximum gaps, class service imbalance, peak outstanding work and drain
   time. Report both offered and accepted counts. Use the same observation
   interval for competing classes, including any drain.
+
+  For a request that yields once and immediately becomes ready again,
+  the second dispatch adds another wait to the same request.
+
+  ```text
+  Intended      First       Poll 1    Yield      Poll 2   Done
+  arrival       ready       starts    / ready    starts
+     |------------|-----------|---------|----------|--------|
+     | submission |  wait 1   | service |  wait 2  | service|
+     |<----------------- request latency ------------------>|
+  ```
+
+  This example publishes immediately at admission. Each ready-to-run
+  sample covers just one wait. Starting at the first ready timestamp
+  would hide late submission.
+
 - Simulated workers complete simultaneous events in a stable order.
   Start the shared monotonic epoch after all native workers register
   as idle. Exclude pool startup from solo and loaded replays. Use cheap

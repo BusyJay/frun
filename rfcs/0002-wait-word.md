@@ -155,6 +155,21 @@ sentinel under the same lock. Cancellation can still unlink a node from
 the ring. Drain the remaining nodes even if a waker unwinds, before the
 sentinel leaves scope. New registrations join the original queue.
 
+A broadcast takes a snapshot under the queue lock. Here C registers
+after the snapshot, while B cancels before the drain selects it.
+
+```text
+                         Live queue      Detached broadcast
+Before wake_all          [A]--[B]        -
+Detach under lock        empty           [S]--[A]--[B]--(S)
+Register C               [C]             [S]--[A]--[B]--(S)
+Cancel B                 [C]             [S]--[A]-------(S)
+Select A                 [C]             [S]------------(S)
+```
+
+Both ends marked S are the same pinned sentinel. The notifier can now
+wake A outside the lock. C remains eligible for a later notification.
+
 - Serialize the final condition check and insertion with waiter selection.
   If the value still differs when registration races with a notification,
   the waiter must see the mismatch or be eligible for selection. Preserve
