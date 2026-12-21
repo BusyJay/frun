@@ -175,7 +175,7 @@ impl Spawner {
         &self,
         future: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(), Closed> {
-        self.submit(Work::Detached(Box::pin(future)), Admission::Default)
+        self.submit(Work::detached(future), Admission::Default)
     }
 
     fn submit(&self, work: Work, admission: Admission) -> Result<(), Closed> {
@@ -415,7 +415,7 @@ struct Shared {
     loads: Box<[CachePadded<AtomicUsize>]>,
     closed: AtomicBool,
     parking: Parking,
-    live: [Mutex<HashMap<usize, Arc<Task>>>; SHARDS],
+    live: [Mutex<HashMap<usize, Task>>; SHARDS],
     exhausted: AtomicBool,
     excess: Mutex<VecDeque<Packet>>,
 }
@@ -425,8 +425,8 @@ impl Shared {
         self.closed.load(Acquire)
     }
 
-    fn register(&self, task: &Arc<Task>) -> bool {
-        let key = Arc::as_ptr(task).addr();
+    fn register(&self, task: &Task) -> bool {
+        let key = task.key();
         let mut live = self.live[(key >> 6) % SHARDS].lock().unwrap();
         if self.stopped() {
             return false;
@@ -435,8 +435,8 @@ impl Shared {
         true
     }
 
-    fn retire(&self, task: &Arc<Task>) {
-        let key = Arc::as_ptr(task).addr();
+    fn retire(&self, task: &Task) {
+        let key = task.key();
         self.live[(key >> 6) % SHARDS].lock().unwrap().remove(&key);
     }
 
@@ -586,7 +586,7 @@ impl<'a> Worker<'a> {
         if let Some(local) = short {
             return split::run(worker, local, long, fair);
         }
-        let mut first = task::FirstPoll::default();
+
         let mut clock = clock::Clock::new();
         let mut probe = WakeProbe::default();
         let mut probe_wake = false;
@@ -628,7 +628,7 @@ impl<'a> Worker<'a> {
                 // Hand one notification to each remaining public item.
                 pool.parking.signal_many(worker.public.public_slots());
             }
-            let outcome = Task::run(&mut entry, pool, &mut first, &mut clock, |time, _, _| {
+            let outcome = Task::run(&mut entry, pool, &mut clock, |time, _, _| {
                 (
                     false,
                     worker.private.as_mut().map_or(time.v, |q| q.finish(*time)),
@@ -636,6 +636,12 @@ impl<'a> Worker<'a> {
             });
             probe_wake = cfg!(all(target_os = "linux", target_arch = "x86_64"))
                 && matches!(outcome, Outcome::ResumedIdle);
+            if matches!(outcome, Outcome::Retire) {
+                let Runnable::Resume(task, _) = &entry.value else {
+                    unreachable!()
+                };
+                pool.retire(task);
+            }
             if matches!(outcome, Outcome::Requeue) && !pool.stopped() {
                 if let Some(rank) = &mut worker.private {
                     if rank.len() == CAP {

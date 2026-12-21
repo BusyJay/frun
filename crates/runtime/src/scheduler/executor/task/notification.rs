@@ -20,6 +20,9 @@ pub(super) enum Return<T> {
 
 pub(super) struct Slot<T, M> {
     state: AtomicU8,
+    // Only the exclusive poll/cancel owner or final destructor can
+    // touch this flag. It fits beside state in the header padding.
+    future_live: UnsafeCell<bool>,
     work: UnsafeCell<Option<T>>,
     resume: UnsafeCell<Option<M>>,
 }
@@ -28,7 +31,8 @@ pub(super) struct Slot<T, M> {
 // an idle/queued task may access work. The idle wake winner alone takes
 // resume, before it can publish the unique ready packet. Close never
 // touches resume. All transfers use acquire-release transitions. No
-// references escape either cell and final destruction requires ownership.
+// references escape the cells. Only the token owner or final destructor
+// can access future_live, including during unwinding.
 unsafe impl<T: Send, M: Send> Sync for Slot<T, M> {}
 
 // SAFETY: the caller must own this cell for the entire operation.
@@ -46,6 +50,7 @@ impl<T, M> Slot<T, M> {
     pub(super) fn new() -> Self {
         Self {
             state: AtomicU8::new(RUNNING),
+            future_live: UnsafeCell::new(true),
             work: UnsafeCell::new(None),
             resume: UnsafeCell::new(None),
         }
@@ -54,6 +59,22 @@ impl<T, M> Slot<T, M> {
     #[cfg(all(test, not(frun_loom)))]
     pub(super) fn notified(&self) -> bool {
         self.state.load(Relaxed) == NOTIFIED
+    }
+
+    /// # Safety
+    /// The caller must hold the exclusive future token or be destroying
+    /// the allocation. Never call from a wake or a losing close.
+    pub(super) unsafe fn take_live(&self) -> bool {
+        // SAFETY: token handoffs use acquire/release. No other path
+        // accesses the flag, even when a close races a running poll.
+        #[cfg(frun_loom)]
+        return self
+            .future_live
+            .with_mut(|p| unsafe { std::mem::take(&mut *p) });
+        #[cfg(not(frun_loom))]
+        unsafe {
+            std::mem::take(&mut *self.future_live.get())
+        }
     }
 
     pub(super) fn wake(&self) -> Option<M> {
@@ -133,6 +154,15 @@ impl<T, M> Slot<T, M> {
         Return::Cancelled(unsafe { replace(&self.work, None) }.unwrap())
     }
 
+    /// # Safety
+    /// Only the running owner may finish. It must never publish another
+    /// Pending state. A racing close can only delegate cleanup to us and
+    /// a racing wake can only set the low notification bit.
+    pub(super) unsafe fn finish(&self) {
+        self.state
+            .store(CLOSED, std::sync::atomic::Ordering::Release);
+    }
+
     pub(super) fn close(&self) -> Option<T> {
         match self.state.swap(CLOSED, AcqRel) {
             // SAFETY: no poll owner remains, late claims must fail and
@@ -180,6 +210,22 @@ mod tests {
     use loom::{sync::Arc, thread};
 
     #[test]
+    fn terminal_owner_excludes_close_and_wake() {
+        loom::model(|| {
+            let slot = Arc::new(Slot::<(), ()>::new());
+            let peer = slot.clone();
+            let wake = thread::spawn(move || peer.wake());
+            let peer = slot.clone();
+            let close = thread::spawn(move || peer.close());
+            // SAFETY: this initial owner never publishes Pending.
+            unsafe { slot.finish() };
+            assert_eq!(wake.join().unwrap(), None);
+            assert_eq!(close.join().unwrap(), None);
+            assert_eq!(slot.wake(), None);
+        });
+    }
+
+    #[test]
     fn concurrent_wakes_coalesce_across_pending() {
         loom::model(|| {
             let slot = Arc::new(Slot::new());
@@ -209,7 +255,14 @@ mod tests {
             loom::model(move || {
                 let slot = Arc::new(Slot::new());
                 let task = slot.clone();
-                let close = thread::spawn(move || task.close());
+                let close = thread::spawn(move || {
+                    let closed = task.close();
+                    if closed.is_some() {
+                        // SAFETY: close acquired the idle or queued driver.
+                        assert!(unsafe { task.take_live() });
+                    }
+                    closed
+                });
                 let task = slot.clone();
                 let wake = thread::spawn(move || task.wake());
                 // SAFETY: this is the sole initial publisher.
@@ -227,7 +280,13 @@ mod tests {
                     // SAFETY: one valid packet and the waker has returned.
                     _ => unsafe { slot.claim() },
                 };
+                if payload.is_some() {
+                    // SAFETY: we claimed the packet or retained the driver.
+                    assert!(unsafe { slot.take_live() });
+                }
                 let cleaned = close.join().unwrap();
+                // SAFETY: both peers have joined and no packet survives.
+                assert!(!unsafe { slot.take_live() });
                 assert_eq!(
                     [payload, cleaned].into_iter().flatten().collect::<Vec<_>>(),
                     [17]

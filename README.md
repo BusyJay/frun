@@ -38,7 +38,9 @@ assert_eq!(rx.recv().unwrap(), 42);
 
 Keep the executor alive until the work is done. Dropping a join handle
 detaches its task. Use `spawn_detached` when no result is needed to skip
-the result slot.
+the result slot. [Task storage](rfcs/0007-worker-timers.md) holds
+the future and scheduler state together. Release stale wakers promptly
+because they retain this storage even after the future is destroyed.
 A poll runs to completion, so split long CPU work
 into chunks and yield between them. Blocking a worker reduces the pool's
 capacity.

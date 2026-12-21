@@ -105,6 +105,16 @@ impl<T> Slot<T> {
     }
 
     /// # Safety
+    /// Only the second owner to release may clear the slot. Neither
+    /// owner may access its contents again. Wakers have no slot access.
+    pub(super) unsafe fn clear(&self) {
+        // SAFETY: the second release acquired the other owner's final
+        // writes. Remove the value before running any user destructor.
+        let value = unsafe { self.access(|p| std::mem::replace(p, Payload::Empty)) };
+        drop(value);
+    }
+
+    /// # Safety
     /// Only the unique driver may prepare, at most once, with the
     /// state of this same allocation. Release the driver before waking.
     pub unsafe fn prepare(&self, state: &State, value: T) -> Option<Waker> {

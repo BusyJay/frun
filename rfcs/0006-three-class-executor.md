@@ -77,8 +77,9 @@ preclude a per-task latency guarantee.
 
 Fresh gets one turn. A self-wake can continue the turn within the
 limits below. An actual suspension ends it. Every remaining job
-resumes in Short or Long. A first poll that finishes can avoid
-allocating a shared task unless its waker was cloned.
+resumes in Short or Long. [RFC 0007](0007-worker-timers.md)
+allocates the task and future together. A first poll that finishes
+skips the live registry.
 
 The following are initial settings of the adaptive constructor.
 They guide scheduling without guaranteeing a latency bound.
@@ -331,13 +332,13 @@ Exactly one queue packet or running worker owns poll access to a
 runnable task. Polling and destruction of the future are mutually
 exclusive. A suspended task is rooted in a sharded registry until
 retirement or shutdown. An idle wake takes resume metadata before
-publishing the unique ready packet. A claim acquires the work cell.
+publishing the unique ready packet. A claim acquires the poll token.
 Closing a running task delegates its cleanup to the owner. Closing
 idle or queued work excludes subsequent claims.
 
 A borrowed waker may be used on scoped threads during one poll.
 Borrowed callbacks set a shared flag. A clone owns an Arc to the task
-and never borrows the stack. During a resumed poll a thread-local
+and never borrows the stack. During a poll a thread-local
 identity token also recognizes owned self-wakes on that worker. The
 packet keeps the address live. Restore the token even on unwind.
 A pending owner can requeue once. Completion discards local signals.
@@ -353,11 +354,11 @@ of the slot and release the claim before invoking or dropping it.
 For an attached reader, the driver prepares the result and publishes
 READY on release before invoking the waiter. The reader can release
 into DETACHED even during completion without touching the payload.
-If the driver observes DETACHED, it is the last owner and can free
-the allocation without publishing READY. Only the last owner, after
-acquiring the other's release, may reconstruct the original Box.
-Both views preserve the pinned job's layout and drop glue. Direct
-detached work has no join state or completion waiter.
+If the driver observes DETACHED, it can discard the output without
+publishing READY. The second logical owner to release clears the slot
+after acquiring the peer's final access. The Arc allocation may outlive
+both owners through a retained waker. Direct detached work has no join
+state or completion waiter.
 
 Workers register a bit before their final full search. A global
 reservation, idle scan, registration and final empty check use

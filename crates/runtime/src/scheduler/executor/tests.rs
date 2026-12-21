@@ -600,7 +600,7 @@ fn multiple_workers_and_overflow_preserve_every_continuation() {
                 pool.shared
                     .live
                     .iter()
-                    .all(|shard| shard.lock().unwrap().is_empty())
+                    .all(|s| s.lock().unwrap().is_empty())
             );
         }
     }
@@ -941,7 +941,7 @@ fn retained_spawners_release_every_injector_on_shutdown() {
         let drops = drops.clone();
         let handle = spawn.clone();
         // A queued future can itself own a spawner.
-        let work = Work::Detached(Box::pin(async move { drop((handle, drops)) }));
+        let work = Work::detached(async move { drop((handle, drops)) });
         submitter
             .pool
             .publish_on(submitter.queue, Packet::Fresh(Runnable::new(work), SLICE));
@@ -1035,9 +1035,9 @@ fn stale_single_source_hint_cannot_hide_work_from_a_busy_worker() {
     recv(&ready);
 
     let (tx, rx) = mpsc::channel();
-    let work = Work::Detached(Box::pin(async move {
+    let work = Work::detached(async move {
         tx.send(polls.load(Relaxed)).unwrap();
-    }));
+    });
     pool.shared
         .publish_on(1, Packet::Fresh(Runnable::new(work), SLICE));
     // Simulate an indefinitely stale load that points only at queue 0.

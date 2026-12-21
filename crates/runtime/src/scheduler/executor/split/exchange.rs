@@ -518,7 +518,7 @@ mod tests {
         let (mut dst, _) = LocalQueue::new(2).unwrap();
         let mut x = Exchange::new(ExchangeConfig::default(), true, src, 0, 1000);
         for ns in [1, 2] {
-            let task = Runnable::new(Work::Detached(Box::pin(async {})));
+            let task = Runnable::new(Work::detached(async {}));
             x.long
                 .admit(Packet::Fresh(task, Duration::from_nanos(ns)).unpack());
         }
@@ -553,7 +553,7 @@ mod tests {
         started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let packet = |ns| {
             Packet::Fresh(
-                Runnable::new(Work::Detached(Box::pin(async {}))),
+                Runnable::new(Work::detached(async {})),
                 Duration::from_nanos(ns),
             )
         };

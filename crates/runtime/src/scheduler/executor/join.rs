@@ -1,141 +1,75 @@
-//! Two views of one allocation. Only the driver can poll or cancel.
-//! The result can be read concurrently, including during a user poll.
+//! The reader and the scheduler share the task allocation. Only the
+//! two result owners can access the payload, even if wakers outlive both.
 mod pair;
 mod slot;
 
-use super::task::{Work, isolate};
-use pair::Half;
-use slot::{Slot, State};
+use super::task::{Allocation, Sink, Work, isolate};
+use pair::Pair;
+#[cfg(test)]
+use slot::State;
 use std::{
-    cell::UnsafeCell,
     future::Future,
-    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     pin::Pin,
-    task::{Context, Poll, Waker},
+    sync::Arc,
+    task::{Context, Poll},
 };
 
 /// The task panicked or its executor stopped before delivering the result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JoinError;
 
-type ResultSlot<T> = Slot<Result<T, JoinError>>;
+type ResultSlot<T> = Pair<Result<T, JoinError>>;
 
 trait ResultAccess<T>: Send + Sync {
-    fn slot(&self) -> &ResultSlot<T>;
+    fn result(&self) -> &ResultSlot<T>;
+}
+
+impl<F: Future + Send> ResultAccess<F::Output> for Allocation<F, ResultSlot<F::Output>>
+where
+    F::Output: Send,
+{
+    fn result(&self) -> &ResultSlot<F::Output> {
+        self.sink()
+    }
 }
 
 /// Await a submitted task. Dropping the join handle detaches the task.
 #[must_use = "dropping the handle detaches the task"]
-pub struct Join<T>(Half<dyn ResultAccess<T>>);
+pub struct Join<T>(Arc<dyn ResultAccess<T>>);
 
 impl<T> Future for Join<T> {
     type Output = Result<T, JoinError>;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // SAFETY: only this non-cloneable handle can read the result.
-        // The mutable borrow excludes another poll or detach.
-        unsafe { self.0.slot().poll(self.0.state(), cx.waker()) }
+        let pair = self.0.result();
+        // SAFETY: the only reader is non-cloneable and exclusively borrowed.
+        unsafe { pair.slot.poll(&pair.state, cx.waker()) }
     }
 }
 
 impl<T> Drop for Join<T> {
     fn drop(&mut self) {
+        let pair = self.0.result();
         // SAFETY: Drop has exclusive access to the only reader.
-        if let Some(waker) = unsafe { self.0.slot().detach(self.0.state()) } {
-            isolate(|| drop(waker));
-        }
+        let abandoned = unsafe { pair.slot.detach(&pair.state) };
+        // SAFETY: this is the last reader access, even if a waiter panics.
+        unsafe { pair.release(false) };
+        isolate(|| drop(abandoned));
     }
 }
 
-struct Job<F: Future> {
-    future: UnsafeCell<Option<F>>,
-    slot: ResultSlot<F::Output>,
-}
-
-// SAFETY: wrap creates exactly one Driver and one result view. Access
-// to future requires exclusive access to that Driver, including during
-// cancellation. The result view can only touch the synchronized slot.
-// Both values can be transferred or destroyed on another thread.
-unsafe impl<F: Future + Send> Sync for Job<F> where F::Output: Send {}
-
-impl<F: Future + Send> ResultAccess<F::Output> for Job<F>
-where
-    F::Output: Send,
-{
-    fn slot(&self) -> &ResultSlot<F::Output> {
-        &self.slot
-    }
-}
-
-trait Execute: Send + Sync {
-    /// # Safety
-    /// The caller must hold this job's sole Driver and its own state.
-    unsafe fn poll(&self, cx: &mut Context<'_>, state: &State) -> Poll<Option<Waker>>;
-
-    /// # Safety
-    /// The caller must own the sole Driver, which has not published a
-    /// result, pass its own state and never poll it again.
-    unsafe fn cancel(&self, state: &State) -> Option<Waker>;
-}
-
-impl<F: Future + Send> Execute for Job<F>
-where
-    F::Output: Send,
-{
-    unsafe fn poll(&self, cx: &mut Context<'_>, state: &State) -> Poll<Option<Waker>> {
-        // SAFETY: the caller excludes any other poll or cancellation.
-        // The box keeps the job in place and neither erased view can
-        // unwrap it. Only Pin::set or final destruction drops the future.
-        let mut slot = unsafe { Pin::new_unchecked(&mut *self.future.get()) };
-        let value = std::task::ready!(slot.as_mut().as_pin_mut().unwrap().poll(cx));
-        // Keep the unpublished output out of the future's unwind path.
-        // Its destructor may also panic. The driver still owns cancellation.
-        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| slot.set(None))) {
-            isolate(|| drop(value));
-            resume_unwind(payload);
-        }
-        // SAFETY: the driver supplies this allocation's state. After
-        // Ready the driver releases its half before invoking the waiter.
-        Poll::Ready(unsafe { self.slot.prepare(state, Ok(value)) })
-    }
-
-    unsafe fn cancel(&self, state: &State) -> Option<Waker> {
-        // Even a panicking destructor must resolve a retained join.
+impl<T: Send + 'static> Sink<T> for ResultSlot<T> {
+    unsafe fn finish(&self, value: Option<T>) {
+        // An already detached reader can cause prepare to drop the
+        // output. Even a panicking destructor must release the driver.
+        let mut waiter = None;
         isolate(|| {
-            // SAFETY: the last driver has exclusive access, including
-            // after a poll unwound. Drop in the same pinned storage.
-            unsafe { Pin::new_unchecked(&mut *self.future.get()) }.set(None);
+            // SAFETY: the unique terminal driver owns this sink.
+            waiter = unsafe { self.slot.prepare(&self.state, value.ok_or(JoinError)) };
         });
-        // SAFETY: the driver is cancelled only before successful publication.
-        unsafe { self.slot.prepare(state, Err(JoinError)) }
-    }
-}
-
-pub(super) struct Driver(Option<Half<dyn Execute, true>>);
-
-impl Driver {
-    pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        let job = self.0.as_ref().unwrap();
-        // SAFETY: wrap creates the sole driver. Its state and result
-        // payload belong to the same allocation.
-        let waiter = std::task::ready!(unsafe { job.poll(cx, job.state()) });
-        drop(self.0.take());
-        if let Some(waker) = waiter {
-            isolate(|| waker.wake());
-        }
-        Poll::Ready(())
-    }
-}
-
-impl Drop for Driver {
-    fn drop(&mut self) {
-        if let Some(job) = self.0.take() {
-            // SAFETY: Drop exclusively owns the unique Driver and has
-            // removed the job, so it can never be polled again.
-            let waiter = unsafe { job.cancel(job.state()) };
-            drop(job);
-            if let Some(waker) = waiter {
-                isolate(|| waker.wake());
-            }
+        // SAFETY: no more driver access after result preparation.
+        unsafe { self.release(true) };
+        if let Some(waiter) = waiter {
+            isolate(|| waiter.wake());
         }
     }
 }
@@ -145,12 +79,8 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    let job = Job {
-        future: UnsafeCell::new(Some(future)),
-        slot: ResultSlot::new(),
-    };
-    let (reader, driver) = pair::split(job);
-    (Join(reader), Work::Joined(Driver(Some(driver))))
+    let (reader, work) = Work::joined(future, ResultSlot::new());
+    (Join(reader), work)
 }
 
 #[cfg(test)]
@@ -159,6 +89,7 @@ mod tests {
     use std::{
         cell::Cell,
         marker::PhantomPinned,
+        panic::{AssertUnwindSafe, catch_unwind},
         sync::{
             Arc,
             atomic::{AtomicUsize, Ordering::Relaxed},
