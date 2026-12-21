@@ -60,7 +60,7 @@ impl<T> GlobalQueue<T> {
 
     // A sole worker has no thieves. Keep the refill in ticket order
     // without publishing the suffix through the concurrent local deque.
-    #[cfg(all(feature = "experimental", not(frun_loom)))]
+    #[cfg(not(frun_loom))]
     pub(in crate::scheduler) fn refill(
         &self,
         dst: &mut std::collections::VecDeque<T>,

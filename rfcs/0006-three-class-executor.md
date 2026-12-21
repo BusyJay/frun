@@ -7,7 +7,7 @@
 
 ## Summary
 
-Expose an opt-in work-stealing executor for standard Rust futures.
+Expose a work-stealing executor for standard Rust futures.
 `Executor::adaptive(workers)` selects one policy that favors first polls,
 keeps short continuations responsive and bounds the time spent on a
 single long continuation before considering its peers.
@@ -23,7 +23,7 @@ task that sleeps for a second can still be cheap to run.
 
 ## Guide-level explanation
 
-Enable `experimental` on `frun`. `Executor::adaptive(workers)` takes a
+`Executor::adaptive(workers)` takes a
 positive `usize` and returns `io::Result<Executor>`. The constructor
 rejects zero with `io::ErrorKind::InvalidInput` before starting workers.
 Keep the pool alive while using its cloneable, non-owning spawner.
@@ -368,8 +368,8 @@ ticket space returns the packet for overflow handling.
 
 ### Validation
 
-Run `cargo test -p frun-runtime --features experimental` and
-`cargo bench -p frun-runtime --features experimental --bench executor`.
+Run `cargo test -p frun-runtime` and
+`cargo bench -p frun-runtime --bench executor`.
 The [fixed-work benchmark](../crates/runtime/benches/executor.rs) reports
 submission and completion time from the same start. Check each case
 independently. Detached cases end when all stores are observed. Joined
@@ -413,8 +413,8 @@ Cover the following invariants with focused tests.
   the corresponding debt unchanged. Verify deadline renewal at
   equality and preservation of the remaining request on transfer.
 
-Enable `experimental` for both concurrency checks. Run Loom with
-`RUSTFLAGS="--cfg frun_loom" cargo test -p frun-runtime --release --lib --features experimental`.
+Run Loom with
+`RUSTFLAGS="--cfg frun_loom" cargo test -p frun-runtime --release --lib`.
 Model waiter replacement and detachment racing with completion, both
 orders of last-owner release, and concurrent wakes racing with a
 pending poll. Check that the payload is destroyed once, a displaced
@@ -425,7 +425,7 @@ queue ticket. A lone worker must find the work or receive a wake
 before it can stay parked.
 
 Run the corresponding focused tests under
-`cargo +nightly miri test -p frun-runtime --lib --features experimental`
+`cargo +nightly miri test -p frun-runtime --lib`
 with multiple seeds, strict provenance and Tree Borrows. Exercise
 the actual pinned storage, erased join owners, waker replacement,
 coalescing and parking handoffs. Use native stress tests for repeated
@@ -440,7 +440,7 @@ for subsequent polls without repeating the measured poll.
 
 Evaluate scheduling policy separately from fixed-work throughput.
 Run the [adaptive replay](../crates/runtime/benches/adaptive/README.md)
-with `cargo bench -p frun-runtime --features experimental-trace --bench adaptive`.
+with `cargo bench -p frun-runtime --features trace --bench adaptive`.
 Following [RFC 0001](0001-project-direction.md) and
 [RFC 0005](0005-scheduler-evaluation.md), replay the same open-loop
 arrivals on the live executor across repeated release runs. Use a

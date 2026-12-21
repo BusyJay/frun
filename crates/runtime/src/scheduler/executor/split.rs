@@ -1,4 +1,4 @@
-//! Shared workers for the two-class and three-class experiments.
+//! Shared workers for the two-class and three-class policies.
 mod exchange;
 pub use exchange::ExchangeConfig;
 mod fair;
@@ -650,7 +650,7 @@ fn drive<const FAIR: bool>(
                 turn.ns = turn.ns.min(limit);
             }
             let before = item.time.v;
-            #[cfg(feature = "experimental-trace")]
+            #[cfg(feature = "trace")]
             let prior_service = service;
             let outcome = Task::run(
                 &mut item,
@@ -729,7 +729,7 @@ fn drive<const FAIR: bool>(
                     (stay_short, reference)
                 },
             );
-            #[cfg(feature = "experimental-trace")]
+            #[cfg(feature = "trace")]
             trace::finish(fresh, short, service - prior_service);
             polls += 1;
             // Only the first adaptive Fresh yield can extend the initial

@@ -8,15 +8,14 @@ publish.workspace = true
 description = "Runtime and work-stealing scheduler for frun."
 
 [features]
-experimental = ["dep:libc"]
-experimental-trace = ["experimental"]
+trace = []
 
 [dependencies]
 crossbeam-utils = "0.8"
 frun-sync.workspace = true
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
-libc = { version = "0.2", optional = true }
+libc = "0.2"
 
 [target.'cfg(frun_loom)'.dependencies]
 loom = "0.7"
@@ -41,9 +40,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(frun_loom)", "cfg(frun_que
 [[bench]]
 name = "executor"
 harness = false
-required-features = ["experimental"]
 
 [[bench]]
 name = "adaptive"
 harness = false
-required-features = ["experimental-trace"]
+required-features = ["trace"]

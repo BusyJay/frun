@@ -96,7 +96,7 @@ pub(super) fn search_peers<T>(
     miss
 }
 
-#[cfg(all(feature = "experimental", not(frun_loom)))]
+#[cfg(not(frun_loom))]
 impl<T> WorkerQueues<'_, T> {
     // The owner has already missed on its local queue. A miss on one
     // injector leaves the deque empty for the next refill attempt.

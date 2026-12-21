@@ -31,15 +31,10 @@ mod visitors;
 use retirement::Publication;
 use visitors::Visitors;
 
-// Experimental parking can skip writing an empty idle word. Order
+// Worker parking can skip writing an empty idle word. Order
 // the reservation and the final check that can report an empty queue
-// with the idle scan and registration in experimental::parking.
-pub(in crate::scheduler) const TICKET_ORDER: std::sync::atomic::Ordering =
-    if cfg!(feature = "experimental") {
-        SeqCst
-    } else {
-        Relaxed
-    };
+// with the idle scan and registration in executor::parking.
+pub(in crate::scheduler) const TICKET_ORDER: std::sync::atomic::Ordering = SeqCst;
 
 const LIMIT: usize = isize::MAX as usize;
 
@@ -109,7 +104,7 @@ impl<T> Default for GlobalQueue<T> {
 impl<T> GlobalQueue<T> {
     /// Advisory backlog for feedback and placement. Reservations can still be
     /// unpublished. Never use this observation to decide to park.
-    #[cfg(all(feature = "experimental", not(frun_loom)))]
+    #[cfg(not(frun_loom))]
     pub(in crate::scheduler) fn backlog(&self) -> usize {
         let issued = self.cursors.issued.load(Relaxed).min(LIMIT);
         issued.saturating_sub(self.cursors.claimed.load(Relaxed))

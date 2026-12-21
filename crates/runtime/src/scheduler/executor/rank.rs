@@ -770,7 +770,7 @@ mod tests {
     }
 
     // A positive imported displacement can put a job at the back of
-    // both queues. This is a limitation of this experimental policy.
+    // both queues. This is a limitation of this policy.
     #[test]
     fn max_vruntime_can_evict_imports_without_a_poll() {
         let mut r = Rank::new(false);
