@@ -748,7 +748,7 @@ fn drive<const FAIR: bool>(
                         turn.ns = Feedback::limit(
                             &fifo,
                             three,
-                            fair.waiting(rank.len()),
+                            fair.short_waiting(pool, fifo.id, rank.len()),
                             fresh,
                             turn.ns,
                             adaptive,
@@ -803,10 +803,7 @@ fn drive<const FAIR: bool>(
             continue;
         }
         if stay_short && FAIR && fair.ranked() {
-            if due
-                && fair.full_for_exchange(rank, &mut worker.public)
-                && let Some(next) = shared.three.as_ref().unwrap().pop()
-            {
+            if due && let Some(next) = fair.replacement(pool, fifo.id, rank, &mut worker.public) {
                 if evict_max {
                     if let Some(outgoing) = rank.replace_max(item, next, capacity) {
                         shared.rotate(pool, outgoing.into());

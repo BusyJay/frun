@@ -174,6 +174,62 @@ mod tests {
         assert_eq!(final_search.unwrap().time.slice, 4);
     }
 
+    #[test]
+    fn timer_backlog_affects_first_yield_and_full_rank_exchange() {
+        let pool = Executor::adaptive_with_timers(1).unwrap();
+        let shared = pool.shared.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        pool.spawner()
+            .spawn_detached(async move {
+                // Inspect both decisions before the sole worker can drain the lane.
+                let make = |ns| {
+                    Packet::Fresh(
+                        Runnable::new(Work::detached(async {})),
+                        Duration::from_nanos(ns),
+                    )
+                    .unpack()
+                };
+                resume_timers(&shared, (0..BATCH).map(|_| (true, make(2))));
+                let mut fair = fair::Fair::new(BATCH, 8000, ShortAdmission::default());
+                let short = shared.short.as_ref().unwrap();
+                let budget = OWNER.with(|owner| {
+                    let fifo = Fifo {
+                        shared: short,
+                        owner,
+                        id: 0,
+                        seed: 1,
+                        turns: 0,
+                        revealed: false,
+                    };
+                    Feedback::limit(
+                        &fifo,
+                        short.three.as_ref().unwrap(),
+                        fair.short_waiting(&shared, 0, 0),
+                        false,
+                        500_000,
+                        true,
+                    )
+                });
+                let (local, _peer) = LocalQueue::new(CAP).unwrap();
+                let mut public = WorkerQueues::new(local, &shared.global[0], &[], 0);
+                let mut rank = Rank::new(false);
+                // One item is running and the other slots are occupied.
+                for _ in 1..BATCH {
+                    rank.admit(make(1));
+                }
+                let next = fair.replacement(&shared, 0, &mut rank, &mut public);
+                let lane = &shared.timers.get().unwrap().lanes[0];
+                drop(std::mem::take(&mut *lane.queue.lock().unwrap()));
+                lane.len.store(0, Release);
+                tx.send((budget, next.map(|item| item.time.slice))).unwrap();
+            })
+            .unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            (250_000, Some(2))
+        );
+    }
+
     // Keep the only consumer inside this poll while inspecting publication.
     #[test]
     fn full_timer_lane_preserves_short_overflow_and_long_routing() {

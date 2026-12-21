@@ -227,7 +227,30 @@ impl Fair {
         }
     }
 
-    pub(super) fn full_for_exchange(
+    // The lane contributes to Short demand, but occupies no rank slots.
+    pub(super) fn short_waiting(&self, pool: &Shared, id: usize, ranked: usize) -> usize {
+        let pending = pool
+            .timers
+            .get()
+            .map_or(0, |t| t.lanes[id].len.load(Relaxed));
+        self.waiting(ranked).saturating_add(pending)
+    }
+
+    pub(super) fn replacement(
+        &mut self,
+        pool: &Shared,
+        id: usize,
+        rank: &mut Rank<Runnable>,
+        public: &mut WorkerQueues<'_, Packet>,
+    ) -> Option<Ready> {
+        if !self.full_for_exchange(rank, public) {
+            return None;
+        }
+        let three = pool.short.as_ref().unwrap().three.as_ref().unwrap();
+        three.next_ready(pool, id, false, &mut self.timer_turns)
+    }
+
+    fn full_for_exchange(
         &mut self,
         rank: &mut Rank<Runnable>,
         public: &mut WorkerQueues<'_, Packet>,
