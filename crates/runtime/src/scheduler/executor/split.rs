@@ -3,12 +3,14 @@ mod exchange;
 pub use exchange::ExchangeConfig;
 mod fair;
 mod feedback;
+mod timers;
 use super::super::worker::search_peers;
 use super::*;
 pub use fair::{FairShortConfig, ShortAdmission};
 pub use feedback::ThreeClassTuning;
 use feedback::{Demand, Feedback};
 use std::cell::RefCell;
+pub(super) use timers::{TimerLane, resume_timers};
 
 pub(super) enum End {
     Foreground,
