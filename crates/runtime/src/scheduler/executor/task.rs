@@ -128,10 +128,10 @@ impl Task {
         self.0.header().state.lane.load(Relaxed) as usize
     }
 
-    pub(super) fn place(&self) -> usize {
+    pub(super) fn place(&self, pool: &Shared) -> usize {
         // The first poll owner publishes this immutable index before
         // handing off the poll token. A steal never changes membership.
-        let id = super::WORKER.get().unwrap_or(0) % super::registry::LANES;
+        let id = super::time::worker_id(pool).unwrap_or(0) % super::registry::LANES;
         self.0.header().state.lane.store(id as u8, Relaxed);
         id
     }
@@ -1054,6 +1054,48 @@ mod lifetime_tests {
             stale.wake();
             assert!(allocation.upgrade().is_none());
         }
+    }
+
+    #[test]
+    fn allocation_layout() {
+        use crate::time::{Sleep, sleep_until};
+        use std::{future::poll_fn, pin::pin, time::Instant};
+        let deadline = Instant::now();
+        let group = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let i = std::hint::black_box(1usize);
+        let f = async move {
+            let mut t = pin!(sleep_until(deadline));
+            let mut first = true;
+            poll_fn(|cx| {
+                let p = t.as_mut().poll(cx);
+                if std::mem::take(&mut first) {
+                    group.fetch_add(1, Relaxed);
+                }
+                p
+            })
+            .await
+            .unwrap();
+            std::hint::black_box((group, deadline, i));
+        };
+        fn measure<F: Future<Output = ()> + Send + 'static>(f: F) {
+            // A target-specific budget for this benchmark shape, not an ABI.
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            {
+                assert!(size_of::<Sleep>() <= 64);
+                assert!(size_of::<Header>() <= 64);
+                assert!(size_of::<Allocation<F, Detached>>() <= 200);
+            }
+            println!(
+                "Sleep={} Resume={} Header={} Future={} Option={} Allocation={}",
+                size_of::<Sleep>(),
+                size_of::<Resume>(),
+                size_of::<Header>(),
+                size_of_val(&f),
+                size_of::<Option<F>>(),
+                size_of::<Allocation<F, Detached>>(),
+            );
+        }
+        measure(f)
     }
 
     #[test]

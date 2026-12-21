@@ -161,7 +161,7 @@ impl Registry {
     }
 
     pub(super) fn register(&self, pool: &Shared, task: &Task) -> bool {
-        let i = task.place();
+        let i = task.place(pool);
         let mut lane = self.0[i].lock().unwrap();
         let Some(dir) = lane.as_mut() else {
             return false;

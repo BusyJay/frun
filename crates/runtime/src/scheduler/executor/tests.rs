@@ -1180,7 +1180,7 @@ mod three;
 
 #[test]
 fn registry_holds_detached_pending_without_a_waker() {
-    let pool = Executor::adaptive(2).unwrap();
+    let pool = Executor::adaptive_with_timers(2).unwrap();
     let (started, rx) = mpsc::channel();
     let (held, dropped) = mpsc::channel::<()>();
     pool.spawner()
@@ -1208,7 +1208,7 @@ fn registry_survives_cross_worker_close_and_stale_wakes() {
     }
     const N: usize = 4099;
     for _ in 0..4 {
-        let pool = Executor::adaptive(4).unwrap();
+        let pool = Executor::adaptive_with_timers(4).unwrap();
         let count = Arc::new(AtomicUsize::new(0));
         let (tx, rx) = mpsc::channel();
         for _ in 0..N {
@@ -1262,7 +1262,7 @@ fn registry_survives_cross_worker_close_and_stale_wakes() {
 fn registry_keeps_pending_roots_across_retirement_waves() {
     // Each wave repopulates the same chain on one lane.
     // Keep exactly one unwakeable task per wave until shutdown.
-    let pool = Executor::adaptive(1).unwrap();
+    let pool = Executor::adaptive_with_timers(1).unwrap();
     let (tx, rx) = mpsc::channel();
     let (done, finished) = mpsc::channel();
     let (held, dropped) = mpsc::channel::<()>();
@@ -1339,7 +1339,7 @@ fn registry_mixed_alignment_retirement_and_shutdown() {
         drop(guard);
         N
     }
-    let pool = Executor::adaptive(4).unwrap();
+    let pool = Executor::adaptive_with_timers(4).unwrap();
     let drops = Arc::new(AtomicUsize::new(0));
     let (tx, rx) = mpsc::channel();
     let mut joins = Vec::new();

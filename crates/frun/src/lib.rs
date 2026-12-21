@@ -1,5 +1,18 @@
 //! An async runtime built on standard futures.
 //!
+//! ```
+//! use frun::{Executor, time::sleep};
+//! use std::{sync::mpsc, time::Duration};
+//!
+//! let pool = Executor::adaptive_with_timers(2).unwrap();
+//! let (tx, rx) = mpsc::channel();
+//! pool.spawner().spawn_detached(async move {
+//!     sleep(Duration::from_millis(1)).await.unwrap();
+//!     tx.send(()).unwrap();
+//! }).unwrap();
+//! rx.recv().unwrap();
+//! ```
+//!
 //! Synchronization primitives also work with other executors. Use the
 //! `frun-sync` package directly for a runtime-independent dependency.
 //!

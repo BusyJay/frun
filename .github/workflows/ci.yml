@@ -22,7 +22,7 @@ jobs:
       - run: cargo +stable fmt --all --check
       - run: cargo +stable clippy --workspace --all-targets -- -D warnings
       - run: cargo +stable clippy --workspace --all-targets --all-features -- -D warnings
-      - name: Model queues, parking and task ownership
+      - name: Model queues, parking, timer exclusion and task ownership
         env:
           RUSTFLAGS: --cfg frun_loom
         run: cargo +stable test -p frun-runtime --release --lib
@@ -49,12 +49,13 @@ jobs:
         env:
           MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-strict-provenance -Zmiri-many-seeds=0..8
         run: cargo miri test --workspace --lib -- --skip scheduler::executor
-      - name: Check pinned futures, notifications and parking handoffs
+      - name: Check pinned futures, timer wheels, notifications and parking handoffs
         env:
           MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-strict-provenance -Zmiri-many-seeds=0..8
         run: >-
           cargo miri test -p frun-runtime --lib --
           executor::join executor::task executor::parking executor::registry
+          executor::time::wheel::
           executor::tests::racing_ticket_and_registration_cannot_both_miss
 
   test:

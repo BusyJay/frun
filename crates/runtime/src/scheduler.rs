@@ -23,3 +23,7 @@ mod join_slot;
 #[cfg(all(test, frun_loom))]
 #[path = "scheduler/executor/task/notification.rs"]
 mod notification;
+
+#[cfg(all(test, frun_loom))]
+#[path = "scheduler/executor/time/wheel/gate.rs"]
+mod wheel_gate;
