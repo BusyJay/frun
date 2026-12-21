@@ -45,6 +45,57 @@ A poll runs to completion, so split long CPU work
 into chunks and yield between them. Blocking a worker reduces the pool's
 capacity.
 
+### Timers
+
+The [timer-enabled constructor](rfcs/0007-worker-timers.md) starts a clock
+thread. Workers register and expire sleeps in per-worker timer wheels.
+
+```rust
+use frun::{Executor, time::sleep};
+use std::time::Duration;
+
+let pool = Executor::adaptive_with_timers(4).unwrap();
+let (tx, rx) = std::sync::mpsc::channel();
+pool.spawner().spawn_detached(async move {
+    tx.send(sleep(Duration::from_millis(30)).await).unwrap();
+}).unwrap();
+rx.recv().unwrap().unwrap();
+```
+
+An interval starts at construction. The wheel rounds the absolute
+deadline up to a 50 µs boundary. Rounding adds less than 50 µs.
+Dispatch and scheduling can add more delay, with no upper bound.
+Use `sleep_until` for an absolute `std::time::Instant`.
+Dropping the future cancels the wait. For a future polled outside this
+pool, use `pool.timer_handle().unwrap().sleep(duration)`. The handle
+retains no executor ownership.
+
+`Sleep` stores its registration inline. Construction, registration, reset
+and cancellation need no per-timer allocation. The executor and custom
+wakers may allocate separately. Dropping a pending timer synchronously
+unlinks it. Ordinary `.await` handles pinning automatically.
+
+For repeated waits, pin the timer once. Reset releases the previous
+waiter and the next poll registers the new deadline. If a collection
+needs movable handles, use `Box::pin` at the call site.
+
+```rust
+use frun::time::{Instant, TimerError, sleep};
+use std::{pin::pin, time::Duration};
+
+async fn two_delays(delay: Duration) -> Result<(), TimerError> {
+    let mut timer = pin!(sleep(delay));
+    timer.as_mut().await?;
+    let next = Instant::now().checked_add(delay).ok_or(TimerError::OutOfRange)?;
+    timer.as_mut().reset(next);
+    timer.as_mut().await
+}
+```
+
+Internally, deadlines use nanoseconds from a process-local monotonic
+origin. Deadlines beyond that span (about 584 years) return
+`TimerError::OutOfRange`.
+
 ## Waiting for a change
 
 A producer sets the flag before waking waiters. Each waiter checks the

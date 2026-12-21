@@ -18,6 +18,7 @@ mod rank;
 mod registry;
 mod split;
 mod task;
+pub mod time;
 #[cfg(feature = "trace")]
 #[doc(hidden)]
 pub mod trace;
@@ -87,7 +88,7 @@ struct Submitter {
 type Submission = CachePadded<Submitter>;
 thread_local! {
     // Dedicated threads stay workers through queue and TLS destruction.
-    static WORKER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SUBMITTER: usize = {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         NEXT.fetch_add(1, Relaxed) % SUBMITTERS
@@ -338,6 +339,7 @@ impl Executor {
         }
         let shared = Arc::new(Shared {
             short,
+            timers: std::sync::OnceLock::new(),
             // Limit the cost of initializing a block on a live submission.
             global: (0..workers.min(INJECTORS))
                 .map(|_| GlobalQueue::with_block_size(256).expect("valid injector block size"))
@@ -391,9 +393,12 @@ impl Drop for Executor {
         let pool = &self.shared;
         pool.closed.store(true, Release);
         pool.parking.wake_all();
+        if let Some(timers) = pool.timers.get() {
+            timers.close();
+        }
         // Workers in different pools can drop each other's executors.
         // Joining any pool from a worker can close a wait cycle.
-        if WORKER.get().is_none() {
+        if !WORKER.get() {
             for worker in self.threads.drain(..) {
                 let _ = worker.join();
             }
@@ -403,6 +408,7 @@ impl Drop for Executor {
 }
 
 struct Shared {
+    timers: std::sync::OnceLock<time::Service>,
     short: Option<Box<split::Short>>,
     global: Box<[GlobalQueue<Packet>]>,
     used: AtomicUsize,
@@ -555,8 +561,9 @@ impl<'a> Worker<'a> {
         long: Option<LocalQueue<Packet>>,
         fair: Option<(usize, ShortAdmission)>,
     ) {
-        WORKER.set(Some(id));
+        WORKER.set(true);
         pool.parking.attach(id);
+        time::attach(pool, id);
         let home = id % pool.global.len();
         let mut worker = Self {
             sources: Sources { home, searches: 0 },
