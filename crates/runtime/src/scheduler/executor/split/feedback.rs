@@ -323,7 +323,7 @@ mod tests {
         let mut depth = 0;
         for target in [3_999, 4_000, 8_000] {
             while depth < target {
-                let task = Runnable::new(Work::Detached(Box::pin(async {})));
+                let task = Runnable::new(Work::detached(async {}));
                 shared
                     .queue
                     .tickets
@@ -341,13 +341,13 @@ mod tests {
             assert!(shared.queue.pop().is_some());
         }
         for _ in 0..4_000 {
-            let task = Runnable::new(Work::Detached(Box::pin(async {})));
+            let task = Runnable::new(Work::detached(async {}));
             shared
                 .queue
                 .push_overflow(Packet::Fresh(task, Duration::ZERO));
         }
         for _ in 0..64 {
-            let task = Runnable::new(Work::Detached(Box::pin(async {})));
+            let task = Runnable::new(Work::detached(async {}));
             three.queue.push_overflow(Packet::Timed(task, 1, 1, 0));
         }
         let demand = Demand::sample(&fifo, &three, 0);

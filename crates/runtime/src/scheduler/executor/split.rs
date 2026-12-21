@@ -500,7 +500,7 @@ fn drive<const FAIR: bool>(
     };
     let mut balance = Balance::default();
     let mut feedback = Feedback::default();
-    let mut first = task::FirstPoll::default();
+
     let mut clock = clock::Clock::new();
     let mut meter = tuning::Meter::new(&shared.tuner);
     let mut fair = fair::Fair::new(capacity, meter.settings.request, admission);
@@ -652,83 +652,77 @@ fn drive<const FAIR: bool>(
             let before = item.time.v;
             #[cfg(feature = "trace")]
             let prior_service = service;
-            let outcome = Task::run(
-                &mut item,
-                pool,
-                &mut first,
-                &mut clock,
-                |time, account, result| {
-                    let delta = time.v - before;
-                    service += delta;
-                    let elapsed = delta.min(i128::from(u64::MAX)) as u64;
-                    if FAIR
-                        && !fresh
-                        && let Some(exchange) = &mut fair.exchange
-                    {
-                        exchange.observe(short, elapsed);
-                    }
-                    let previous = account.lifetime;
-                    account.lifetime = previous.saturating_add(elapsed);
-                    // A terminal Fresh poll has no rank or future placement.
-                    let reference = if fresh && result != Some(Poll::Pending) {
-                        0
-                    } else if short {
-                        let allowance = shared.allowance(account.lifetime, elapsed);
-                        if FAIR {
-                            // Service keys are relative to a worker. Lifetime
-                            // stays absolute through steals and real sleeps.
-                            if time.slice == 0 && time.d == time.v {
-                                time.d += i128::from(settings.request);
-                            }
-                            let reference = if fair.ranked() {
-                                rank.finish_poll(*time, delta, fair.waiting(0))
-                            } else {
-                                // Outside the rank service is relative to the
-                                // task itself. Preserve its outstanding request.
-                                time.v
-                            };
-                            stay_short = account.lifetime < allowance;
-                            if stay_short {
-                                reference
-                            } else {
-                                time.v = 0;
-                                time.d = 0;
-                                0
-                            }
-                        } else {
-                            stay_short = classify(time, i128::from(allowance), settings.request);
-                            0
-                        }
-                    } else if FAIR {
-                        if let Some(exchange) = &mut fair.exchange {
-                            if time.slice == 0 && time.d == time.v {
-                                time.d += i128::from(settings.request);
-                            }
-                            exchange.long.finish_poll(*time, delta, exchange.offers())
-                        } else {
-                            account.long_service = account.long_service.saturating_add(elapsed);
-                            0
-                        }
-                    } else {
-                        // A zero default renews at v in Service::charge. Explicit
-                        // requests always renew at their original distance.
+            let outcome = Task::run(&mut item, pool, &mut clock, |time, account, result| {
+                let delta = time.v - before;
+                service += delta;
+                let elapsed = delta.min(i128::from(u64::MAX)) as u64;
+                if FAIR
+                    && !fresh
+                    && let Some(exchange) = &mut fair.exchange
+                {
+                    exchange.observe(short, elapsed);
+                }
+                let previous = account.lifetime;
+                account.lifetime = previous.saturating_add(elapsed);
+                // A terminal Fresh poll has no rank or future placement.
+                let reference = if fresh && result != Some(Poll::Pending) {
+                    0
+                } else if short {
+                    let allowance = shared.allowance(account.lifetime, elapsed);
+                    if FAIR {
+                        // Service keys are relative to a worker. Lifetime
+                        // stays absolute through steals and real sleeps.
                         if time.slice == 0 && time.d == time.v {
                             time.d += i128::from(settings.request);
                         }
+                        let reference = if fair.ranked() {
+                            rank.finish_poll(*time, delta, fair.waiting(0))
+                        } else {
+                            // Outside the rank service is relative to the
+                            // task itself. Preserve its outstanding request.
+                            time.v
+                        };
+                        stay_short = account.lifetime < allowance;
+                        if stay_short {
+                            reference
+                        } else {
+                            time.v = 0;
+                            time.d = 0;
+                            0
+                        }
+                    } else {
+                        stay_short = classify(time, i128::from(allowance), settings.request);
+                        0
+                    }
+                } else if FAIR {
+                    if let Some(exchange) = &mut fair.exchange {
+                        if time.slice == 0 && time.d == time.v {
+                            time.d += i128::from(settings.request);
+                        }
+                        exchange.long.finish_poll(*time, delta, exchange.offers())
+                    } else {
                         account.long_service = account.long_service.saturating_add(elapsed);
-                        rank.finish(*time)
-                    };
-                    meter.record(
-                        previous,
-                        account.lifetime,
-                        elapsed,
-                        short,
-                        result == Some(Poll::Ready(())),
-                        short && !stay_short && result == Some(Poll::Pending),
-                    );
-                    (stay_short, reference)
-                },
-            );
+                        0
+                    }
+                } else {
+                    // A zero default renews at v in Service::charge. Explicit
+                    // requests always renew at their original distance.
+                    if time.slice == 0 && time.d == time.v {
+                        time.d += i128::from(settings.request);
+                    }
+                    account.long_service = account.long_service.saturating_add(elapsed);
+                    rank.finish(*time)
+                };
+                meter.record(
+                    previous,
+                    account.lifetime,
+                    elapsed,
+                    short,
+                    result == Some(Poll::Ready(())),
+                    short && !stay_short && result == Some(Poll::Pending),
+                );
+                (stay_short, reference)
+            });
             #[cfg(feature = "trace")]
             trace::finish(fresh, short, service - prior_service);
             polls += 1;
@@ -795,6 +789,13 @@ fn drive<const FAIR: bool>(
             if FAIR && short && admission.reserve {
                 fair.charge(service);
             }
+        }
+        if matches!(outcome, Outcome::Retire) {
+            let Runnable::Resume(task, _) = item.value else {
+                unreachable!()
+            };
+            pool.retire(&task);
+            continue;
         }
         if !matches!(outcome, Outcome::Requeue) || pool.stopped() {
             continue;
@@ -878,7 +879,7 @@ mod tests {
         };
         let packet = |ns| {
             Packet::Fresh(
-                Runnable::new(Work::Detached(Box::pin(async {}))),
+                Runnable::new(Work::detached(async {})),
                 Duration::from_nanos(ns),
             )
         };
@@ -949,7 +950,7 @@ mod tests {
             let lifetime = 2_000_000;
             assert_eq!(shared.allowance(lifetime, 0), 5_000_000);
             for _ in 0..64 {
-                let task = Runnable::new(Work::Detached(Box::pin(async {})));
+                let task = Runnable::new(Work::detached(async {}));
                 three.queue.tickets.push(Packet::Timed(task, 1, 1, 0));
             }
             assert_eq!(shared.allowance(lifetime, 0), expected);
@@ -982,7 +983,7 @@ mod tests {
                 ThreeClassTuning::ALL,
             ));
             for _ in 0..64 {
-                let task = Runnable::new(Work::Detached(Box::pin(async {})));
+                let task = Runnable::new(Work::detached(async {}));
                 shared.queue.tickets.push(Packet::Timed(task, 1, 1, 0));
             }
             assert_eq!(shared.allowance(expected - 1, 500_000), 5_000_000);
@@ -1049,7 +1050,7 @@ mod tests {
             turns: 0,
             revealed: false,
         };
-        let task = || Runnable::new(Work::Detached(Box::pin(async {})));
+        let task = || Runnable::new(Work::detached(async {}));
         shared
             .queue
             .tickets
@@ -1078,7 +1079,7 @@ mod tests {
                 1,
             );
             let shared = shared.unwrap();
-            let task = || Runnable::new(Work::Detached(Box::pin(async {})));
+            let task = || Runnable::new(Work::detached(async {}));
             for _ in 0..REFILL {
                 shared
                     .queue

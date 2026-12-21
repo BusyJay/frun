@@ -45,3 +45,7 @@ harness = false
 name = "adaptive"
 harness = false
 required-features = ["trace"]
+
+[[bench]]
+name = "task_alloc"
+harness = false

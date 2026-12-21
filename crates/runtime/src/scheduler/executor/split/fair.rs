@@ -431,7 +431,7 @@ mod tests {
         let mut fair = Fair::new(2, 8000, ShortAdmission::default());
         let packet = |ns| {
             Packet::Fresh(
-                Runnable::new(Work::Detached(Box::pin(async {}))),
+                Runnable::new(Work::detached(async {})),
                 Duration::from_nanos(ns),
             )
         };
