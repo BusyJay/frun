@@ -459,9 +459,7 @@ impl Wheel {
             if targets.len == 0 {
                 break;
             }
-            for target in targets.drain() {
-                isolate(|| target.wake());
-            }
+            targets.flush();
         }
     }
 }
@@ -643,7 +641,11 @@ impl Future for Sleep {
             // Cloning a waker can run user code. Recheck under the lock.
             // Even a faulty clock must retire a pending registration before
             // returning an error. No stale target can survive Ready.
-            let sampled = now_ns();
+            let sampled = now_ns().and_then(|now| {
+                (now >= home.signal.offset)
+                    .then_some(now)
+                    .ok_or(TimerError::ClockFault)
+            });
             let replacement = sampled
                 .is_ok_and(|now| now < deadline)
                 .then(|| Target::new(cx.waker()));
@@ -675,13 +677,12 @@ impl Future for Sleep {
             return Poll::Ready(Ok(()));
         }
         let wheel = self.wheel()?;
+        // The process epoch can precede this service by an arbitrary
+        // interval. A valid epoch sample can still predate the wheel.
+        let elapsed = sampled
+            .checked_sub(wheel.signal.offset)
+            .ok_or(TimerError::ClockFault)?;
         let key = wheel.signal.key(deadline);
-        if key == 0 {
-            // A future deadline preceding the wheel's creation implies
-            // that the clock regressed. Do not turn it into early success.
-            return Poll::Ready(Err(TimerError::ClockFault));
-        }
-        let elapsed = sampled.saturating_sub(wheel.signal.offset);
         let now = elapsed / TICK_NS;
         let target = Target::new(cx.waker());
         self.register(wheel, now, key, target)

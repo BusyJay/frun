@@ -700,3 +700,91 @@ fn expiry_and_close_isolate_panicking_targets() {
         }
     }
 }
+
+fn future_wheel() -> Arc<Wheel> {
+    let mut w = wheel();
+    let signal = Arc::get_mut(&mut Arc::get_mut(&mut w).unwrap().signal).unwrap();
+    signal.origin = Instant::now() + Duration::from_secs(600);
+    signal.offset = encode(epoch(), Some(signal.origin));
+    w
+}
+
+#[test]
+fn clock_before_wheel_origin_rejects_registration() {
+    // Simulate a worker whose clock regressed after service creation.
+    // A dedicated thread keeps the synthetic worker out of the test runner.
+    thread::spawn(|| {
+        let w = future_wheel();
+        LOCAL.with(|slot| {
+            assert!(
+                slot.set(Local {
+                    pool: Weak::new(),
+                    worker: 0,
+                    wheel: OnceCell::from(w.clone()),
+                    spare: Cell::new(None),
+                })
+                .is_ok()
+            );
+        });
+        let mut timer = pin!(sleep(Duration::from_secs(3600)));
+        assert_eq!(
+            timer.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Err(TimerError::ClockFault))
+        );
+        assert!(timer.home.is_none());
+        assert_eq!(w.next.load(Acquire), NEVER);
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn clock_before_wheel_origin_unlinks_a_pending_wait() {
+    let w = future_wheel();
+    let mut timer = pin!(sleep(Duration::from_secs(3600)));
+    let key = w.signal.key(timer.deadline);
+    arm(timer.as_mut(), &w, key);
+    assert_eq!(
+        timer.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+        Poll::Ready(Err(TimerError::ClockFault))
+    );
+    assert!(
+        w.lock()
+            .slots
+            .iter()
+            .flat_map(|slot| &slot.lists)
+            .all(|list| list.head.is_none() && list.tail.is_none())
+    );
+}
+
+#[test]
+fn shutdown_coalesces_equal_targets_within_each_batch() {
+    struct Count(AtomicU32);
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Relaxed);
+        }
+    }
+    let w = wheel();
+    let count = Arc::new(Count(AtomicU32::new(0)));
+    let waker = Waker::from(count.clone());
+    let mut timers = Vec::new();
+    for _ in 0..=BATCH {
+        let mut timer = Box::pin(sleep(Duration::from_secs(3600)));
+        assert!(
+            timer
+                .as_mut()
+                .register(w.clone(), 0, 1, Target::new(&waker))
+                .is_pending()
+        );
+        timers.push(timer);
+    }
+    w.signal.closed.store(true, SeqCst);
+    w.close();
+    assert_eq!(count.0.load(Relaxed), 2);
+    assert!(
+        timers
+            .iter()
+            .all(|t| t.entry.result() == Some(Err(TimerError::Closed)))
+    );
+}
