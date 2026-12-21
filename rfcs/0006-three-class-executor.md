@@ -109,6 +109,24 @@ debt prefers Fresh and Short as a group when nonpositive and Long
 otherwise. Within the group, the inner debt prefers Fresh when
 nonpositive and Short otherwise. Try the other side on a miss.
 
+The two decisions form a tree. Read it once per dispatch to find
+the preferred class before applying the search shortcuts below.
+
+```text
+                    outer debt
+                  /            \
+              <= 0              > 0
+               /                  \
+          inner debt              Long
+          /        \
+      <= 0          > 0
+       /              \
+    Fresh             Short
+```
+
+For example, with positive outer debt and negative inner debt, Long
+is preferred. If Long misses, Fresh is the first choice in the group.
+
 At turn end let `t` be the total charged poll time. Apply each balance
 independently using its preference at dispatch. Only charge a side
 when it was preferred, so using spare capacity earns no future debt.

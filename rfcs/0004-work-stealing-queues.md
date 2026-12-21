@@ -188,6 +188,25 @@ reusing slots. `spare_capacity()` computes a lower bound from the same
 protected interval. A successful ordinary push writes the slot and
 release-stores the advanced tail.
 
+With one spare destination slot, a thief takes two items from a full
+six-slot ring. It returns A directly and writes B to the destination.
+The owner can see the new head before the thief finishes reading.
+
+```text
+Slot index               0    1    2    3    4    5
+Before claim            [A]  [B]  [C]  [D]  [E]  [F]
+While thief reads       [A]  [B]  [C]  [D]  [E]  [F]
+                         ^         ^
+                         held      head
+After thief releases    [ ]  [ ]  [C]  [D]  [E]  [F]
+                         ^         ^
+                         tail      head
+```
+
+The tail wraps to index 0. While the two slots are held, the owner
+cannot overwrite either one. After observing the release, it can
+write to 0 and 1 without disturbing the ready interval.
+
 On an idle empty deque, a front push uses the ordinary path. Otherwise
 the owner acquires the head, rejects a full ring or a held prefix,
 and initializes the preceding slot privately. Thieves can only take
