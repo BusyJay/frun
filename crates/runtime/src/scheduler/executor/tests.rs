@@ -596,12 +596,7 @@ fn multiple_workers_and_overflow_preserve_every_continuation() {
                 assert!(!std::mem::replace(&mut done[recv(&rx)], true));
             }
             wait_for_park(&pool);
-            assert!(
-                pool.shared
-                    .live
-                    .iter()
-                    .all(|s| s.lock().unwrap().is_empty())
-            );
+            assert!(pool.shared.live.len() == 0);
         }
     }
 }
@@ -727,12 +722,7 @@ fn queued_work_is_owned_until_shutdown_without_registration() {
     let joins: Vec<_> = (0..600)
         .map(|_| spawner.spawn(async { 1 }).unwrap())
         .collect();
-    assert!(
-        pool.shared
-            .live
-            .iter()
-            .all(|s| s.lock().unwrap().is_empty())
-    );
+    assert!(pool.shared.live.len() == 0);
     let closed = Arc::downgrade(&pool.shared);
     let shutdown = thread::spawn(move || drop(pool));
     let until = Instant::now() + WAIT;
@@ -1187,3 +1177,210 @@ mod exchange;
 mod fair;
 mod placement;
 mod three;
+
+#[test]
+fn registry_holds_detached_pending_without_a_waker() {
+    let pool = Executor::adaptive(2).unwrap();
+    let (started, rx) = mpsc::channel();
+    let (held, dropped) = mpsc::channel::<()>();
+    pool.spawner()
+        .spawn_detached(async move {
+            started.send(()).unwrap();
+            std::future::pending::<()>().await;
+            drop(held);
+        })
+        .unwrap();
+    recv(&rx);
+    wait_for_park(&pool);
+    assert_eq!(dropped.try_recv(), Err(mpsc::TryRecvError::Empty));
+    drop(pool);
+    assert_eq!(dropped.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+}
+
+#[test]
+fn registry_survives_cross_worker_close_and_stale_wakes() {
+    use std::sync::atomic::Ordering::SeqCst;
+    struct Count(Arc<AtomicUsize>);
+    impl Drop for Count {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, SeqCst);
+        }
+    }
+    const N: usize = 4099;
+    for _ in 0..4 {
+        let pool = Executor::adaptive(4).unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..N {
+            let guard = Count(count.clone());
+            let tx = tx.clone();
+            pool.spawner()
+                .spawn_detached(async move {
+                    let mut first = true;
+                    poll_fn(|cx| {
+                        if std::mem::take(&mut first) {
+                            tx.send(cx.waker().clone()).unwrap();
+                            Poll::Pending
+                        } else {
+                            Poll::Ready(())
+                        }
+                    })
+                    .await;
+                    drop(guard);
+                })
+                .unwrap();
+        }
+        let wakers: Vec<_> = (0..N).map(|_| recv(&rx)).collect();
+        let (done, rx) = mpsc::channel();
+        let spawn = pool.spawner();
+        for w in wakers.iter().step_by(2) {
+            w.wake_by_ref();
+        }
+        spawn
+            .spawn_detached(async move {
+                drop(pool);
+                done.send(()).unwrap();
+            })
+            .unwrap();
+        for w in wakers.iter().rev() {
+            w.wake_by_ref();
+        }
+        recv(&rx);
+        let until = Instant::now() + WAIT;
+        while count.load(SeqCst) != N {
+            assert!(Instant::now() < until);
+            thread::yield_now();
+        }
+        for w in wakers {
+            w.wake();
+        }
+        assert_eq!(count.load(SeqCst), N);
+    }
+}
+
+#[test]
+fn registry_keeps_pending_roots_across_retirement_waves() {
+    // Each wave repopulates the same chain on one lane.
+    // Keep exactly one unwakeable task per wave until shutdown.
+    let pool = Executor::adaptive(1).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let (done, finished) = mpsc::channel();
+    let (held, dropped) = mpsc::channel::<()>();
+    const N: usize = 128 * 65;
+    for wave in 1..=3 {
+        let guard = held.clone();
+        let (first, started) = mpsc::channel();
+        pool.spawner()
+            .spawn_detached(async move {
+                first.send(()).unwrap();
+                std::future::pending::<()>().await;
+                drop(guard);
+            })
+            .unwrap();
+        recv(&started);
+        for _ in 0..N {
+            let tx = tx.clone();
+            let done = done.clone();
+            pool.spawner()
+                .spawn_detached(async move {
+                    let mut first = true;
+                    poll_fn(|cx| {
+                        if std::mem::take(&mut first) {
+                            tx.send(cx.waker().clone()).unwrap();
+                            Poll::Pending
+                        } else {
+                            Poll::Ready(())
+                        }
+                    })
+                    .await;
+                    done.send(()).unwrap();
+                })
+                .unwrap();
+        }
+        let mut wakes: Vec<_> = (0..N).map(|_| recv(&rx)).collect();
+        wait_for_park(&pool);
+        assert_eq!(pool.shared.live.len(), N + wave);
+        // Alternate interior, head and tail removals.
+        while !wakes.is_empty() {
+            let index = wakes.len() / 2;
+            wakes.swap_remove(index).wake();
+        }
+        for _ in 0..N {
+            recv(&finished);
+        }
+        wait_for_park(&pool);
+        assert_eq!(pool.shared.live.len(), wave);
+    }
+    drop(held);
+    assert_eq!(dropped.try_recv(), Err(mpsc::TryRecvError::Empty));
+    drop(pool);
+    assert_eq!(dropped.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+}
+#[test]
+fn registry_mixed_alignment_retirement_and_shutdown() {
+    #[repr(align(1024))]
+    struct Aligned(Arc<AtomicUsize>);
+    impl Drop for Aligned {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Relaxed);
+        }
+    }
+    async fn wait<const N: usize>(guard: Aligned, signal: mpsc::Sender<Waker>) -> usize {
+        let mut first = true;
+        poll_fn(|cx| {
+            if std::mem::take(&mut first) {
+                signal.send(cx.waker().clone()).unwrap();
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+        .await;
+        drop(guard);
+        N
+    }
+    let pool = Executor::adaptive(4).unwrap();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let (tx, rx) = mpsc::channel();
+    let mut joins = Vec::new();
+    for i in 0..1024 {
+        let guard = Aligned(drops.clone());
+        let handle = match i % 4 {
+            0 => pool.spawner().spawn(wait::<0>(guard, tx.clone())),
+            1 => pool.spawner().spawn(wait::<1>(guard, tx.clone())),
+            2 => pool.spawner().spawn(wait::<2>(guard, tx.clone())),
+            _ => pool.spawner().spawn(wait::<3>(guard, tx.clone())),
+        };
+        joins.push(handle.unwrap());
+    }
+    let wakes: Vec<_> = (0..joins.len()).map(|_| recv(&rx)).collect();
+    wait_for_park(&pool);
+    assert_eq!(pool.shared.live.len(), joins.len());
+    for w in wakes.iter().step_by(2) {
+        w.wake_by_ref();
+    }
+    let until = Instant::now() + WAIT;
+    while drops.load(Relaxed) < 512 {
+        assert!(Instant::now() < until);
+        thread::yield_now();
+    }
+    wait_for_park(&pool);
+    assert_eq!(pool.shared.live.len(), 512);
+    drop(pool);
+    for w in wakes {
+        w.wake();
+    }
+    let mut finished = 0;
+    for (i, mut join) in joins.into_iter().enumerate() {
+        match std::pin::Pin::new(&mut join).poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(Ok(n)) => {
+                assert_eq!(n, i % 4);
+                finished += 1;
+            }
+            Poll::Ready(Err(JoinError)) => {}
+            Poll::Pending => panic!("unresolved join after shutdown"),
+        }
+    }
+    assert_eq!(finished, 512);
+    assert_eq!(drops.load(Relaxed), 1024);
+}

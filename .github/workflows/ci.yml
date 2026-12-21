@@ -54,7 +54,7 @@ jobs:
           MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-strict-provenance -Zmiri-many-seeds=0..8
         run: >-
           cargo miri test -p frun-runtime --lib --
-          executor::join executor::task executor::parking
+          executor::join executor::task executor::parking executor::registry
           executor::tests::racing_ticket_and_registration_cannot_both_miss
 
   test:
