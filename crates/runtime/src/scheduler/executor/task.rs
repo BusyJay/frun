@@ -1255,7 +1255,7 @@ pub(super) fn with_test_waker(token: Arc<()>, run: impl FnOnce(&mut Context<'_>)
     PollWake::new(&task).poll(|cx| run(cx));
 }
 
-#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+#[cfg(test)]
 impl Work {
     pub(super) fn completed_for_retirement_test(mut self) -> Task {
         let task = self.0.as_ref().unwrap().clone();

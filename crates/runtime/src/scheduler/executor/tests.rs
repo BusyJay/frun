@@ -1185,7 +1185,7 @@ fn timer_workers_retire_full_batches_and_the_tail_before_parking() {
     let pool = Executor::adaptive_with_timers(1).unwrap();
     let (ready, waiting) = mpsc::channel();
     let (done, finished) = mpsc::channel();
-    const N: usize = 1031;
+    const N: usize = 1159;
     for i in 0..N {
         let ready = ready.clone();
         let done = done.clone();
