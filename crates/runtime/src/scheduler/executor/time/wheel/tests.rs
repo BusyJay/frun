@@ -602,3 +602,101 @@ fn competing_wheel_users_and_unwinding_preserve_exclusivity() {
     });
     assert_eq!(*lock.lock(), 8 * n);
 }
+
+#[test]
+fn the_first_terminal_transition_survives_a_delayed_poll() {
+    for close_first in [true, false] {
+        let w = wheel();
+        // Use the synthetic tick to order the transitions. The real
+        // deadline has elapsed by the time the owner observes either one.
+        let mut timer = pin!(sleep(Duration::ZERO));
+        arm(timer.as_mut(), &w, 1);
+        let slot = flip(&w);
+        let mut batch = Batch::new();
+        if !close_first {
+            assert!(!w.claim(slot, 1, &mut batch).0);
+        }
+        w.signal.closed.store(true, SeqCst);
+        w.close();
+        assert!(!w.claim(slot, 1, &mut batch).0);
+        batch.flush();
+        let expected = if close_first {
+            Err(TimerError::Closed)
+        } else {
+            Ok(())
+        };
+        assert_eq!(
+            timer.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(expected)
+        );
+    }
+}
+
+#[test]
+fn expiry_and_close_isolate_panicking_targets() {
+    struct BadWake(Arc<AtomicU32>);
+    impl Wake for BadWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_or(1, Relaxed);
+            panic!("wake failed");
+        }
+    }
+    struct BadDrop(Arc<AtomicU32>);
+    impl Wake for BadDrop {
+        fn wake(self: Arc<Self>) {
+            drop(self);
+        }
+    }
+    impl Drop for BadDrop {
+        fn drop(&mut self) {
+            self.0.fetch_or(2, Relaxed);
+            panic!("drop failed");
+        }
+    }
+    struct Count(AtomicU32);
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Relaxed);
+        }
+    }
+    for close in [true, false] {
+        let w = wheel();
+        let panics = Arc::new(AtomicU32::new(0));
+        let count = Arc::new(Count(AtomicU32::new(0)));
+        let mut timers = Vec::new();
+        for waker in [
+            Waker::from(Arc::new(BadWake(panics.clone()))),
+            Waker::from(Arc::new(BadDrop(panics.clone()))),
+            Waker::from(count.clone()),
+        ] {
+            let mut timer = Box::pin(sleep(Duration::ZERO));
+            let target = Target::new(&waker);
+            drop(waker);
+            assert!(
+                timer
+                    .as_mut()
+                    .register(w.clone(), 0, 1, target)
+                    .is_pending()
+            );
+            timers.push(timer);
+        }
+        if close {
+            w.signal.closed.store(true, SeqCst);
+            w.close();
+        } else {
+            let mut batch = Batch::new();
+            assert!(!w.claim(flip(&w), 1, &mut batch).0);
+            batch.flush();
+        }
+        assert_eq!(panics.load(Relaxed), 3);
+        assert_eq!(count.0.load(Relaxed), 1);
+        for timer in &timers {
+            let expected = if close {
+                Err(TimerError::Closed)
+            } else {
+                Ok(())
+            };
+            assert_eq!(timer.entry.result(), Some(expected));
+        }
+    }
+}
