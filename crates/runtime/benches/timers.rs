@@ -35,16 +35,23 @@ fn rss() -> u64 {
 struct Counter {
     count: AtomicUsize,
     deadline: Instant,
-    tx: mpsc::Sender<Instant>,
+    tx: mpsc::Sender<Result<Instant, &'static str>>,
 }
 struct Target(Arc<Counter>, AtomicBool);
 impl Wake for Target {
     fn wake(self: Arc<Self>) {
-        assert!(!self.1.swap(true, Relaxed), "duplicate wake");
+        // The runtime isolates callback panics. Report errors to the driver.
+        if self.1.swap(true, Relaxed) {
+            let _ = self.0.tx.send(Err("duplicate wake"));
+            return;
+        }
         let now = Instant::now();
-        assert!(now >= self.0.deadline, "early wake");
+        if now < self.0.deadline {
+            let _ = self.0.tx.send(Err("early wake"));
+            return;
+        }
         if self.0.count.fetch_sub(1, Relaxed) == 1 {
-            self.0.tx.send(Instant::now()).unwrap();
+            let _ = self.0.tx.send(Ok(Instant::now()));
         }
     }
 }
@@ -90,6 +97,7 @@ fn bulk(pool: &Executor, n: usize, lead: Duration, burst: bool) {
             .unwrap();
     }
     drop(tx);
+    drop(done);
     let arms: Vec<_> = (0..groups)
         .map(|_| rx.recv_timeout(WAIT).unwrap())
         .collect();
@@ -98,11 +106,17 @@ fn bulk(pool: &Executor, n: usize, lead: Duration, burst: bool) {
     println!("armed_ns={} rss_kib={}", setup.as_nanos(), rss());
     if burst {
         let last = (0..groups)
-            .map(|_| events.recv_timeout(WAIT).unwrap())
+            .map(|_| events.recv_timeout(WAIT).unwrap().unwrap())
             .max()
             .unwrap();
-        println!("last_wake_ns={}", (last - deadline).as_nanos());
         drop(arms);
+        // A late duplicate may arrive after the last unique callback.
+        match events.recv_timeout(WAIT) {
+            Err(mpsc::RecvTimeoutError::Disconnected) => {}
+            Ok(Err(error)) => panic!("{error}"),
+            other => panic!("expected all targets to be released, got {other:?}"),
+        }
+        println!("last_wake_ns={}", (last - deadline).as_nanos());
     } else {
         let (tx, rx) = mpsc::channel();
         let begin = Instant::now();
@@ -242,13 +256,35 @@ fn tasks(pool: &Executor, n: usize, lead: Duration, case: &str) {
     );
 }
 
+fn check_callbacks() {
+    for early in [false, true] {
+        let (tx, rx) = mpsc::channel();
+        let counter = Arc::new(Counter {
+            count: AtomicUsize::new(1),
+            deadline: Instant::now() + if early { WAIT } else { Duration::ZERO },
+            tx,
+        });
+        let target = Arc::new(Target(counter, AtomicBool::new(false)));
+        if early {
+            target.wake();
+            assert_eq!(rx.recv_timeout(WAIT).unwrap(), Err("early wake"));
+        } else {
+            target.clone().wake();
+            target.wake();
+            rx.recv_timeout(WAIT).unwrap().unwrap();
+            assert_eq!(rx.recv_timeout(WAIT).unwrap(), Err("duplicate wake"));
+        }
+    }
+}
+
+fn rank(p: u128, len: usize) -> usize {
+    (p * len as u128).div_ceil(1000) as usize
+}
+
 fn report(mut samples: Vec<Duration>) {
     samples.sort_unstable();
-    for p in [500, 990, 999, 1000] {
-        println!(
-            "q{p}_ns={}",
-            samples[(p * samples.len()).div_ceil(1000) - 1].as_nanos()
-        );
+    for p in [500_u128, 990, 999, 1000] {
+        println!("q{p}_ns={}", samples[rank(p, samples.len()) - 1].as_nanos());
     }
 }
 
@@ -304,6 +340,9 @@ fn main() {
         "burst" => bulk(&pool, n, lead, true),
         "tasks" | "spread" | "fanout" => tasks(&pool, n, lead, case),
         "--test" => {
+            check_callbacks();
+            assert_eq!(rank(1000, usize::MAX), usize::MAX);
+            assert_eq!(rank(500, 257), 129);
             for mode in ["tasks", "spread", "fanout"] {
                 tasks(&pool, 257, Duration::from_millis(100), mode);
             }
