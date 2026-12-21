@@ -69,6 +69,12 @@ run early, but expiry requires a due key. Check the original deadline
 before reporting success. A poll can complete an elapsed wait directly,
 even before binding. Dispatch and scheduling delay have no upper bound.
 
+For a registered wait, the first terminal transition under the home
+lock decides the result until reset. If shutdown unlinks it first,
+poll returns `Closed` even after the deadline passes. If expiry wins,
+later shutdown cannot revoke it. A successful poll still checks the
+clock. An elapsed, unregistered wait needs no live service.
+
 | Error | Condition |
 | --- | --- |
 | `OutOfRange` | The interval or deadline cannot be represented within the roughly 584-year span. |
@@ -125,6 +131,11 @@ poll can take an owned task reference directly. Restore that identity
 on nesting and unwind. For other wakers, verify any captured clone
 with `will_wake` and fall back to the owned waker on uncertainty.
 
+On both expiry and shutdown, isolate each user wake and each discarded
+waker's destructor from unwinding into the delivery loop. Continue with
+the remaining targets even if one panics. This also applies to dropping
+duplicates during coalescing. The guarantee assumes unwinding panics.
+
 Group native resumptions by destination. A foreign callback ends the
 run. Short continuations can use bounded, stealable queues at their
 normal rank. Probe shared and peer queues during sustained local work.
@@ -156,6 +167,9 @@ the lock, poll token and parking protocol with Loom. Check pinned links,
 waker lifetimes and result ownership under Miri. Measure registration,
 reset, cancellation, aligned and distributed deadlines, and immediate
 tasks with the clock disabled. Report early completions separately.
+Check both orders of close and expiry with a delayed poll. Inject a
+panicking wake and a panicking waker destructor ahead of live targets
+and verify the other notifications survive expiry and shutdown.
 
 ## Drawbacks
 
