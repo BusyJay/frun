@@ -2,7 +2,7 @@
 
 - Feature Name: `worker_timers`
 - Start Date: 2026-12-20
-- RFC PR: Not opened
+- RFC PR: [#16](https://github.com/BusyJay/frun/pull/16)
 - Tracking Issue: Not opened
 
 ## Summary
