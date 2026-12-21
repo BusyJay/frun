@@ -31,12 +31,56 @@ jobs:
           RUSTFLAGS: --cfg frun_queue_narrow
         run: cargo +stable test -p frun-runtime --lib
 
-  miri:
-    name: Miri
+  miri-plan:
+    name: Select Miri coverage
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    outputs:
+      seeds: ${{ steps.plan.outputs.seeds }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The PR merge commit has the base commit as its first parent.
+          fetch-depth: 2
+          persist-credentials: false
+      - id: plan
+        name: Choose seed ranges from the merged changes
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Check both sides of renames. Unknown paths and diff errors
+          # fall back to all seeds, including changes to this workflow.
+          docs=(':(exclude,glob)rfcs/*.md' ':(exclude)README.md'
+                ':(exclude)CONTRIBUTING.md' ':(exclude)AGENTS.md')
+          outside_libs=(':(exclude,glob)crates/*/benches/**'
+                        ':(exclude,glob)crates/*/examples/**'
+                        ':(exclude,glob)crates/*/tests/**')
+          changes=(git diff --no-renames --quiet "$BASE" HEAD -- .)
+          if "${changes[@]}" "${docs[@]}"; then
+            seeds='[]'
+          elif "${changes[@]}" "${docs[@]}" "${outside_libs[@]}"; then
+            seeds='["0..2"]'
+          else
+            seeds='["0..4","4..8"]'
+          fi
+          echo "seeds=$seeds" >> "$GITHUB_OUTPUT"
+          echo "Miri seed ranges: $seeds" >> "$GITHUB_STEP_SUMMARY"
+
+  miri-tests:
+    name: Miri seeds ${{ matrix.seeds }}
+    needs: miri-plan
+    if: needs.miri-plan.outputs.seeds != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        seeds: ${{ fromJSON(needs.miri-plan.outputs.seeds) }}
     timeout-minutes: 30
     env:
+      MIRIFLAGS: >-
+        -Zmiri-tree-borrows -Zmiri-strict-provenance
+        -Zmiri-many-seeds=${{ matrix.seeds }}
       RUSTUP_TOOLCHAIN: nightly-2026-11-13
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -45,18 +89,36 @@ jobs:
       - name: Install Miri
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component miri,rust-src --no-self-update
       - run: cargo miri setup
-      - name: Run library tests with eight seeds
-        env:
-          MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-strict-provenance -Zmiri-many-seeds=0..8
+      - name: Run library tests
         run: cargo miri test --workspace --lib -- --skip scheduler::executor
       - name: Check pinned futures, timer wheels, notifications and parking handoffs
-        env:
-          MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-strict-provenance -Zmiri-many-seeds=0..8
         run: >-
           cargo miri test -p frun-runtime --lib --
           executor::join executor::task executor::parking executor::registry
           executor::time::wheel::
           executor::tests::racing_ticket_and_registration_cannot_both_miss
+
+  # Keep the required check stable across all three coverage levels.
+  miri:
+    name: Miri
+    needs: [miri-plan, miri-tests]
+    if: always() && github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify the selected coverage completed
+        env:
+          PLAN: ${{ needs.miri-plan.result }}
+          SEEDS: ${{ needs.miri-plan.outputs.seeds }}
+          TESTS: ${{ needs.miri-tests.result }}
+        run: |
+          test "$PLAN" = success
+          if [ "$SEEDS" = '[]' ]; then
+            test "$TESTS" = skipped
+            echo "Documentation only. No Miri tests selected."
+          else
+            test -n "$SEEDS"
+            test "$TESTS" = success
+          fi
 
   test:
     name: Test (${{ matrix.os }})
