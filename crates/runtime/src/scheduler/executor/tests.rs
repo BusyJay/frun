@@ -870,7 +870,47 @@ fn rotating_search_visits_every_injector_even_with_a_busy_home() {
 
 #[test]
 fn shared_spawner_wakes_parked_workers_from_multiple_threads() {
-    let pool = Executor::new(INJECTORS, Policy::Eevdf).unwrap();
+    check_concurrent_arrivals(Executor::new(INJECTORS, Policy::Eevdf).unwrap());
+}
+
+#[test]
+fn delegated_search_handles_concurrent_arrivals() {
+    check_concurrent_arrivals(Executor::adaptive_with_timers(INJECTORS).unwrap());
+}
+
+#[test]
+fn running_poll_does_not_cover_a_registered_search() {
+    let pool = Executor::adaptive_with_timers(4).unwrap();
+    let (started, ready) = mpsc::channel();
+    let mut gates = Vec::new();
+    for _ in 0..3 {
+        let (release, gate) = mpsc::channel::<()>();
+        gates.push(release);
+        let started = started.clone();
+        pool.spawner()
+            .spawn_detached(async move {
+                started.send(()).unwrap();
+                let _ = gate.recv_timeout(WAIT * 2);
+            })
+            .unwrap();
+        recv(&ready);
+    }
+    let (done, completions) = mpsc::channel();
+    for round in 0..32 {
+        let done = done.clone();
+        pool.spawner()
+            .spawn_detached(async move {
+                time::sleep(Duration::from_micros(64)).await.unwrap();
+                done.send(round).unwrap();
+            })
+            .unwrap();
+        assert_eq!(recv(&completions), round);
+    }
+    drop(gates);
+    wait_for_park(&pool);
+}
+
+fn check_concurrent_arrivals(pool: Executor) {
     let spawner = pool.spawner();
     let (finished, results) = mpsc::channel();
     let mut releases = Vec::new();
