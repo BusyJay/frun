@@ -86,7 +86,7 @@ impl<T> Stealer<T> {
     /// A racy cursor comparison for speculative steals. Equal cursors
     /// can miss a concurrent push. Never use this to authorize parking,
     /// claim a slot or read its contents.
-    #[cfg(all(feature = "experimental", not(frun_loom)))]
+    #[cfg(not(frun_loom))]
     #[inline]
     pub(in crate::scheduler) fn may_have_work(&self) -> bool {
         self.0.head.load(Relaxed) & LOW != self.0.tail.load(Relaxed)

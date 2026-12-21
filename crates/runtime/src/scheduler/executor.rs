@@ -1,7 +1,7 @@
-//! Experimental work-stealing executor. See RFC 0006.
+//! Work-stealing executor. See RFC 0006.
 //!
 //! ```
-//! use frun_runtime::experimental::{Executor, yield_now};
+//! use frun_runtime::{Executor, yield_now};
 //! let pool = Executor::adaptive(2).unwrap();
 //! let (tx, rx) = std::sync::mpsc::channel();
 //! let join = pool.spawner().spawn(async { yield_now().await; 42 }).unwrap();
@@ -17,7 +17,7 @@ mod parking;
 mod rank;
 mod split;
 mod task;
-#[cfg(feature = "experimental-trace")]
+#[cfg(feature = "trace")]
 #[doc(hidden)]
 pub mod trace;
 mod tuning;
@@ -52,7 +52,7 @@ use task::{Outcome, Ready, Runnable, Task, Work};
 
 type Packet = rank::Packet<Runnable>;
 
-/// Scheduling policy for an experimental executor.
+/// Scheduling policy for the executor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Policy {
     /// RFC 0004 local-first selection, including its strict local preference.
@@ -289,7 +289,7 @@ impl Executor {
     /// Exchange pools report independent worker samples in index order.
     ///
     /// ```
-    /// use frun_runtime::experimental::{Executor, LongScheduling};
+    /// use frun_runtime::{Executor, LongScheduling};
     /// let pool = Executor::adaptive(2).unwrap();
     /// let LongScheduling::Rotation(workers) = pool.tuning().unwrap().long else {
     ///     unreachable!()

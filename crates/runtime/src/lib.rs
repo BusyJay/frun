@@ -6,10 +6,10 @@
     not(test),
     expect(
         dead_code,
-        reason = "Some queue operations are only used in experiments"
+        reason = "Some queue operations are only used by benchmarks and tests"
     )
 )]
 mod scheduler;
 
-#[cfg(all(feature = "experimental", not(frun_loom)))]
-pub use scheduler::experimental;
+#[cfg(not(frun_loom))]
+pub use scheduler::executor::*;

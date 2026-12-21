@@ -479,7 +479,6 @@ fn repeated_submissions_share_a_producer() {
     assert_eq!(q.pop(), None);
 }
 
-#[cfg(feature = "experimental")]
 #[test]
 fn private_refill_respects_spare_capacity_order_and_block_end() {
     let q = GlobalQueue::with_block_size(3).unwrap();

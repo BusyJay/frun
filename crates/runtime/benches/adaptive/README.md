@@ -6,8 +6,8 @@ The second command runs the short CI workload and checks latency,
 competition windows, service charges, gaps and settling on known inputs.
 
 ```sh
-cargo +stable bench -p frun-runtime --features experimental-trace --bench adaptive
-cargo +stable bench -p frun-runtime --features experimental-trace --bench adaptive -- --test
+cargo +stable bench -p frun-runtime --features trace --bench adaptive
+cargo +stable bench -p frun-runtime --features trace --bench adaptive -- --test
 ```
 
 The driver runs three repetitions in release mode on fresh
@@ -18,7 +18,7 @@ remaining schedule. Failed submissions, missing reports and unexpected
 poll counts fail the run. Counts cover measured jobs. Background load
 in the burst and wake cases is separate and drains before teardown.
 
-The optional `experimental-trace` feature enables poll markers on split
+The optional `trace` feature enables poll markers on split
 workers. The worker reports the class and service charge it actually
 used. Marking a poll costs a clock read and a sender clone. Sending
 the result takes place outside the charge. Leave this feature off for

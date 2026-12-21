@@ -1,6 +1,6 @@
 //! Fixed-work checks for the adaptive executor. Each row includes submission.
-//! Run with cargo bench -p frun-runtime --features experimental --bench executor.
-use frun_runtime::experimental::{Executor, yield_now};
+//! Run with cargo bench -p frun-runtime --bench executor.
+use frun_runtime::{Executor, yield_now};
 use std::{
     future::{Future, poll_fn},
     hint::black_box,

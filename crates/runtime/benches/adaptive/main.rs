@@ -1,7 +1,7 @@
 //! Open-loop workloads on the live adaptive executor. See README.md.
 mod metrics;
 
-use frun_runtime::experimental::{
+use frun_runtime::{
     Executor, Spawner,
     trace::{self, Class, Sample},
 };

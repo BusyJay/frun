@@ -13,6 +13,8 @@
 //! ```
 
 pub use frun_runtime as runtime;
+#[cfg(not(frun_loom))]
+pub use frun_runtime::*;
 pub use frun_sync as sync;
 
 pub use sync::{Wait, WaitWord};

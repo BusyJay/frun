@@ -4,7 +4,6 @@ mod global;
 mod local;
 
 pub(super) use global::GlobalQueue;
-#[cfg(feature = "experimental")]
 pub(super) use global::TICKET_ORDER;
 pub(super) use local::{LocalQueue, Steal, Stealer};
 

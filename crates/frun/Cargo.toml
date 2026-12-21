@@ -11,5 +11,5 @@ description = "A performance-first, work-stealing async runtime for Rust."
 frun-runtime.workspace = true
 frun-sync.workspace = true
 
-[features]
-experimental = ["frun-runtime/experimental"]
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(frun_loom)"] }

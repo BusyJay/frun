@@ -2,7 +2,7 @@
 //! Dual exchange adds an independent Long rank and a second offer.
 use super::*;
 
-/// Independent queue-pressure experiments. Both default to off.
+/// Independent queue-pressure controls. Both default to off.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ShortAdmission {
     /// Shorten service turns at the first yield according to waiting work.

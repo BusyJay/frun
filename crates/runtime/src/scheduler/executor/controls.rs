@@ -11,7 +11,7 @@ impl Executor {
     /// Start a shared FIFO/EEVDF pool with independently tunable budgets.
     ///
     /// ```
-    /// use frun_runtime::experimental::{Executor, TwoClassConfig};
+    /// use frun_runtime::{Executor, TwoClassConfig};
     /// let pool = Executor::two_class(2, TwoClassConfig::default()).unwrap();
     /// assert!(pool.tuning().is_some());
     /// ```
@@ -23,7 +23,7 @@ impl Executor {
     /// Start a bounded local Short EEVDF pool with FIFO Long residency.
     ///
     /// ```
-    /// use frun_runtime::experimental::{Executor, FairShortConfig};
+    /// use frun_runtime::{Executor, FairShortConfig};
     /// let pool = Executor::fair_short(4, FairShortConfig::default()).unwrap();
     /// assert!(pool.tuning().is_some());
     /// ```
@@ -34,7 +34,7 @@ impl Executor {
     /// Choose how Short jobs compete for service during bursts.
     ///
     /// ```
-    /// use frun_runtime::experimental::{Executor, ShortAdmission};
+    /// use frun_runtime::{Executor, ShortAdmission};
     /// let admission = ShortAdmission { adaptive_turn: true, reserve: true };
     /// let pool = Executor::fair_short_with_admission(4, Default::default(), admission).unwrap();
     /// ```
@@ -61,7 +61,7 @@ impl Executor {
     /// Use `three_class_with_tuning` to select each feedback mechanism.
     ///
     /// ```
-    /// use frun_runtime::experimental::{Executor, ShortOrder};
+    /// use frun_runtime::{Executor, ShortOrder};
     /// let pool = Executor::three_class(4, Default::default(), ShortOrder::LocalEevdf).unwrap();
     /// ```
     pub fn three_class(
