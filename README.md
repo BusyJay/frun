@@ -97,6 +97,12 @@ origin. Deadlines beyond that span (about 584 years) return
 `TimerError::OutOfRange`. See the [benchmark guide](crates/runtime/benches/timers.md)
 for registration, cancellation, memory and delivery measurements.
 
+On dynamic GNU/Linux, the runtime can serialize large batches of
+detached task releases when both `malloc` and `free` resolve to glibc.
+If a private Rust global allocator leaves those symbols unchanged,
+enable `custom-allocator` on `frun` or `frun-runtime` to disable this
+optimization. The feature does not install an allocator.
+
 ## Waiting for a change
 
 A producer sets the flag before waking waiters. Each waiter checks the

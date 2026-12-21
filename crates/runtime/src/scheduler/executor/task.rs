@@ -139,6 +139,8 @@ impl Task {
 
 trait Erased: Send + Sync + std::any::Any {
     fn into_root(self: Arc<Self>) -> (Node, Restore);
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn detached(&self) -> bool;
     fn header(&self) -> &Header;
     fn waker(self: Arc<Self>) -> RawWaker;
     /// # Safety
@@ -155,6 +157,11 @@ where
     F: Future + Send + 'static,
     S: Sink<F::Output>,
 {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn detached(&self) -> bool {
+        std::any::TypeId::of::<S>() == std::any::TypeId::of::<Detached>()
+    }
+
     fn into_root(self: Arc<Self>) -> (Node, Restore) {
         let raw = Arc::into_raw(self);
         // SAFETY: project the raw Arc without narrowing provenance to a
@@ -516,6 +523,15 @@ pub(super) fn timer_target(source: &Waker) -> Result<Task, Waker> {
 impl Task {
     pub(super) fn link(&self) -> &super::registry::Link {
         &self.0.header().link
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub(super) fn detached(&self) -> bool {
+        self.0.detached()
+    }
+
+    pub(super) fn allocation_size(&self) -> usize {
+        std::mem::size_of_val(&*self.0)
     }
 
     pub(super) fn key(&self) -> usize {
@@ -1237,4 +1253,16 @@ mod lifetime_tests {
 pub(super) fn with_test_waker(token: Arc<()>, run: impl FnOnce(&mut Context<'_>)) {
     let task = Task(Allocation::new(async move { drop(token) }, Detached));
     PollWake::new(&task).poll(|cx| run(cx));
+}
+
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+impl Work {
+    pub(super) fn completed_for_retirement_test(mut self) -> Task {
+        let task = self.0.as_ref().unwrap().clone();
+        assert!(
+            self.poll(&mut Context::from_waker(Waker::noop()))
+                .is_ready()
+        );
+        task
+    }
 }

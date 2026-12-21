@@ -1178,6 +1178,47 @@ mod fair;
 mod placement;
 mod three;
 
+// Force every task through the registry before publishing the burst.
+// The last partial batch must be removed even without another submission.
+#[test]
+fn timer_workers_retire_full_batches_and_the_tail_before_parking() {
+    let pool = Executor::adaptive_with_timers(1).unwrap();
+    let (ready, waiting) = mpsc::channel();
+    let (done, finished) = mpsc::channel();
+    const N: usize = 1031;
+    for i in 0..N {
+        let ready = ready.clone();
+        let done = done.clone();
+        pool.spawner()
+            .spawn_detached(async move {
+                let mut first = true;
+                poll_fn(|cx| {
+                    if std::mem::take(&mut first) {
+                        ready.send(cx.waker().clone()).unwrap();
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(())
+                    }
+                })
+                .await;
+                done.send(i).unwrap();
+            })
+            .unwrap();
+    }
+    let wakes: Vec<_> = (0..N).map(|_| recv(&waiting)).collect();
+    wait_for_park(&pool);
+    let live = || pool.shared.live.len();
+    assert_eq!(live(), N);
+    for w in wakes {
+        w.wake();
+    }
+    let mut seen = vec![false; N];
+    for _ in 0..N {
+        assert!(!std::mem::replace(&mut seen[recv(&finished)], true));
+    }
+    wait_for_park(&pool);
+    assert_eq!(live(), 0);
+}
 #[test]
 fn registry_holds_detached_pending_without_a_waker() {
     let pool = Executor::adaptive_with_timers(2).unwrap();
