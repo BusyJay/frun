@@ -443,6 +443,15 @@ impl Shared {
     // The caller observed an open pool and holds a strong reference
     // throughout publication, including if shutdown races this push.
     fn publish_on(&self, index: usize, item: Packet) {
+        if self.push_on(index, item) {
+            self.parking.signal_after_ticket();
+        } else {
+            self.parking.signal();
+        }
+    }
+
+    // The caller must signal after publication. True denotes a ticket.
+    fn push_on(&self, index: usize, item: Packet) -> bool {
         // Set each hint once. A stale read can only defer a new source
         // until the next periodic search. No RMW in the steady state.
         let bit = 1 << index;
@@ -457,11 +466,9 @@ impl Shared {
             self.exhausted.store(true, Relaxed);
             self.excess.lock().unwrap().push_back(item);
         } else {
-            self.parking.signal_after_ticket();
-            return;
+            return true;
         }
-        // Overflow storage has no reservation to pair with registration.
-        self.parking.signal();
+        false
     }
 
     // Split policies publish all Long work to injector zero.

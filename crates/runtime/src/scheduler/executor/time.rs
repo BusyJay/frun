@@ -145,6 +145,7 @@ pub(super) fn worker_id(pool: &Shared) -> Option<usize> {
 }
 
 pub(super) struct Service {
+    pub(super) lanes: Vec<super::CachePadded<super::split::TimerLane>>,
     wheels: Arc<[Arc<Wheel>]>,
     external: std::sync::atomic::AtomicUsize,
     signal: Arc<Signal>,
@@ -189,6 +190,9 @@ impl Executor {
         signal.thread.set(driver.thread().clone()).unwrap();
         let service = Service {
             external: std::sync::atomic::AtomicUsize::new(0),
+            lanes: (0..workers)
+                .map(|_| super::CachePadded::new(super::split::TimerLane::default()))
+                .collect(),
             wheels,
             signal,
             driver: Mutex::new(Some(driver)),
@@ -281,19 +285,33 @@ fn after(duration: Duration) -> Option<Instant> {
     }
 }
 
-struct Target(Waker);
+enum Target {
+    Native(super::Task),
+    Foreign(Waker),
+}
 
 impl Target {
     fn new(waker: &Waker) -> Self {
-        Self(waker.clone())
+        match super::task::timer_target(waker) {
+            Ok(task) => Self::Native(task),
+            Err(waker) => Self::Foreign(waker),
+        }
     }
 
+    #[cfg(test)]
     fn wake(self) {
-        self.0.wake()
+        match self {
+            Self::Native(task) => task.waker().wake(),
+            Self::Foreign(waker) => waker.wake(),
+        }
     }
 
     fn same(&self, other: &Self) -> bool {
-        self.0.will_wake(&other.0)
+        match (self, other) {
+            (Self::Native(a), Self::Native(b)) => a.key() == b.key(),
+            (Self::Foreign(a), Self::Foreign(b)) => a.will_wake(b),
+            _ => false,
+        }
     }
 }
 
@@ -366,8 +384,39 @@ impl Batch<Target> {
             }
         }
         self.len = unique;
+        let mut ready = Batch::new();
+        let mut destination: Option<Arc<Shared>> = None;
         for target in self.drain() {
-            isolate(|| target.wake());
+            match target {
+                Target::Native(task) => {
+                    let Some((owner, short, item)) = task.timer_ready() else {
+                        continue;
+                    };
+                    // Both handles preserve allocation identity. A matching
+                    // strong owner already keeps this destination alive.
+                    if !destination
+                        .as_ref()
+                        .is_some_and(|pool| Arc::as_ptr(pool) == owner.as_ptr())
+                    {
+                        let Some(pool) = owner.upgrade() else {
+                            continue;
+                        };
+                        if let Some(previous) = destination.replace(pool) {
+                            super::split::resume_timers(&previous, ready.drain());
+                        }
+                    }
+                    ready.push((short, item));
+                }
+                Target::Foreign(waker) => {
+                    if let Some(pool) = destination.take() {
+                        super::split::resume_timers(&pool, ready.drain());
+                    }
+                    isolate(|| waker.wake());
+                }
+            }
+        }
+        if let Some(pool) = destination {
+            super::split::resume_timers(&pool, ready.drain());
         }
     }
 }

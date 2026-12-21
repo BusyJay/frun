@@ -81,6 +81,7 @@ pub(super) struct Fair {
     capacity: usize,
     request: u64,
     admissions: usize,
+    timer_turns: usize,
     resident: Option<Ready>,
     offered_at: Option<i128>,
 }
@@ -105,6 +106,7 @@ impl Fair {
             capacity,
             request,
             admissions: 0,
+            timer_turns: 0,
             resident: None,
             offered_at: None,
         }
@@ -225,7 +227,30 @@ impl Fair {
         }
     }
 
-    pub(super) fn full_for_exchange(
+    // The lane contributes to Short demand, but occupies no rank slots.
+    pub(super) fn short_waiting(&self, pool: &Shared, id: usize, ranked: usize) -> usize {
+        let pending = pool
+            .timers
+            .get()
+            .map_or(0, |t| t.lanes[id].len.load(Relaxed));
+        self.waiting(ranked).saturating_add(pending)
+    }
+
+    pub(super) fn replacement(
+        &mut self,
+        pool: &Shared,
+        id: usize,
+        rank: &mut Rank<Runnable>,
+        public: &mut WorkerQueues<'_, Packet>,
+    ) -> Option<Ready> {
+        if !self.full_for_exchange(rank, public) {
+            return None;
+        }
+        let three = pool.short.as_ref().unwrap().three.as_ref().unwrap();
+        three.next_ready(pool, id, false, &mut self.timer_turns)
+    }
+
+    fn full_for_exchange(
         &mut self,
         rank: &mut Rank<Runnable>,
         public: &mut WorkerQueues<'_, Packet>,
@@ -293,7 +318,12 @@ impl Fair {
             || (!full_search
                 && !fifo.turns.is_multiple_of(BATCH)
                 && worker.private.as_ref().unwrap().len() == 0
-                && three.queue.backlog() == 0);
+                && three.queue.backlog() == 0
+                && worker
+                    .pool
+                    .timers
+                    .get()
+                    .is_none_or(|t| t.lanes[fifo.id].len.load(Relaxed) == 0));
         let mut miss = Steal::Empty;
         for fresh in [fresh_first, !fresh_first] {
             let result = if fresh {
@@ -301,7 +331,9 @@ impl Fair {
                 fifo.next_from(full_search, None)
             } else if three.order == ShortOrder::GlobalFifo {
                 self.source = Source::Deferred;
-                three.pop().map_or(Steal::Empty, Steal::Success)
+                three
+                    .next_ready(worker.pool, fifo.id, full_search, &mut self.timer_turns)
+                    .map_or(Steal::Empty, Steal::Success)
             } else {
                 self.source = Source::Ranked;
                 self.select(worker, fifo, full_search)
@@ -342,7 +374,9 @@ impl Fair {
             self.admissions = 0;
         } else if rank.len() < self.capacity {
             let incoming = match &fifo.shared.three {
-                Some(three) => three.pop().map_or(Steal::Empty, Steal::Success),
+                Some(three) => three
+                    .next_ready(worker.pool, fifo.id, full_search, &mut self.timer_turns)
+                    .map_or(Steal::Empty, Steal::Success),
                 None => fifo.next_from(full_search, None),
             };
             match incoming {

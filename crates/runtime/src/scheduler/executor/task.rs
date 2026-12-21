@@ -395,6 +395,7 @@ impl<'a> PollWake<'a> {
             CURRENT.with(|current| {
                 let old = current.replace(Current {
                     task: self.task,
+                    waker: cx.waker(),
                     notified: false,
                 });
                 // Catch inside the borrow of the stack waker. Restore
@@ -412,6 +413,14 @@ impl<'a> PollWake<'a> {
             // references are valid. No reference escapes in the clone.
             let wake = unsafe { &*data.cast::<PollWake<'_>>() };
             let task = wake.task;
+            // A timer can retain a typed reference for batched activation.
+            // No pointer extracted from an opaque waker is dereferenced.
+            let _ = CAPTURE.try_with(|slot| {
+                if let Some(old) = slot.take() {
+                    slot.set(Some(Some(task.clone())));
+                    drop(old);
+                }
+            });
             task.0.clone().waker()
         }
 
@@ -434,34 +443,74 @@ impl<'a> PollWake<'a> {
 #[derive(Clone, Copy)]
 struct Current {
     task: *const Task,
+    // Identity of the live Waker object, never its opaque data.
+    waker: *const Waker,
     notified: bool,
 }
 
 thread_local! {
+    static CAPTURE: Cell<Option<Option<Task>>> = const { Cell::new(None) };
+
     // A test future can prescribe the charge for its current poll.
     #[cfg(test)]
     pub(super) static POLL_SERVICE_NS: Cell<Option<i128>> = const { Cell::new(None) };
 
     static CURRENT: Cell<Current> = const { Cell::new(Current {
         task: std::ptr::null(),
+        waker: std::ptr::null(),
         notified: false,
     }) };
 }
 
 #[inline]
-fn with_current<R>(f: impl FnOnce(&Task, &Cell<Current>) -> R) -> Option<R> {
+fn with_current<R>(f: impl FnOnce(&Task, *const Waker, &Cell<Current>) -> R) -> Option<R> {
     CURRENT
         .try_with(|slot| {
             let active = slot.get();
             // SAFETY: only poll_catching installs a non-null task. Its
             // shared borrow spans this thread's entire poll, including
-            // unwinding. Nested polls restore the outer task. The
+            // unwinding. Nested polls restore the live outer pair. The
             // callback cannot return a borrow of the task.
             let task = unsafe { active.task.as_ref() }?;
-            Some(f(task, slot))
+            Some(f(task, active.waker, slot))
         })
         .ok()
         .flatten()
+}
+
+// A wrapper can clone a native waker but return a different target.
+// Confirm the final identity and restore the scope on unwind or reentry.
+#[inline(always)]
+pub(super) fn timer_target(source: &Waker) -> Result<Task, Waker> {
+    // Only the actual borrowed waker bypasses clone verification.
+    if let Some(Some(task)) =
+        with_current(|task, waker, _| std::ptr::eq(waker, source).then(|| task.clone()))
+    {
+        return Ok(task);
+    }
+    struct Restore<'a>(&'a Cell<Option<Option<Task>>>);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.0.set(None);
+        }
+    }
+    CAPTURE
+        .try_with(|slot| {
+            if let Some(active) = slot.take() {
+                slot.set(Some(active));
+                return Err(source.clone());
+            }
+            slot.set(Some(None));
+            let _restore = Restore(slot);
+            let owned = source.clone();
+            if let Some(Some(task)) = slot.take()
+                && owned.will_wake(&task.waker())
+            {
+                return Ok(task);
+            }
+            Err(owned)
+        })
+        .unwrap_or_else(|_| Err(source.clone()))
 }
 
 impl Task {
@@ -469,12 +518,10 @@ impl Task {
         &self.0.header().link
     }
 
-    #[cfg(test)]
     pub(super) fn key(&self) -> usize {
         Arc::as_ptr(&self.0).addr()
     }
 
-    #[cfg(test)]
     pub(super) fn waker(&self) -> Waker {
         // SAFETY: Erased::waker always returns the standard library's
         // RawWaker from an owned Arc implementing Wake.
@@ -487,6 +534,18 @@ impl Task {
             // A running owner cancels itself after observing CLOSED.
             unsafe { self.0.cancel() };
         }
+    }
+
+    pub(super) fn timer_ready(self) -> Option<(Weak<Shared>, bool, Ready)> {
+        let (owner, time, short, account) = self.0.header().take_resume()?;
+        Some((
+            owner,
+            short,
+            Entry {
+                value: Runnable::Resume(self, account),
+                time,
+            },
+        ))
     }
 
     // Keep the caller's accounting closure and the hot self-wake path
@@ -615,7 +674,7 @@ impl Header {
     fn take_resume(&self) -> Option<(Weak<Shared>, Service, bool, Account)> {
         // Only the current poll owner may defer an owned wake. Another
         // thread or target still needs the atomic release in Slot::wake.
-        if with_current(|task, slot| {
+        if with_current(|task, _, slot| {
             if !std::ptr::eq(task.0.header(), self) {
                 return false;
             }
@@ -784,6 +843,54 @@ mod tests {
     }
 
     #[test]
+    fn timer_target_tracks_the_exact_waker_across_nested_polls() {
+        let outer = new_task();
+        let inner = new_task();
+        let foreign = inner.waker();
+        let (result, notified) = PollWake::new(&outer).poll_catching(|cx| {
+            let original = cx.waker();
+            assert_eq!(timer_target(original).unwrap().key(), outer.key());
+            // will_wake may return false even for a clone. Check
+            // delivery to the other task instead of vtable identity.
+            let Err(owned) = timer_target(&foreign) else {
+                panic!("captured an unrelated owned waker")
+            };
+            owned.wake();
+            assert!(inner.0.header().state.notified());
+            assert!(timer_target(Waker::noop()).is_err());
+            let check_outer = || {
+                // Verification can conservatively keep an owned Waker.
+                // Both representations must own exactly one outer ref.
+                let target = timer_target(original);
+                assert_eq!(Arc::strong_count(&outer.0), 2);
+                drop(target);
+            };
+            let (nested, _) = PollWake::new(&inner).poll_catching(|cx| {
+                assert_eq!(timer_target(cx.waker()).unwrap().key(), inner.key());
+                check_outer();
+                Poll::Ready(())
+            });
+            assert!(nested.unwrap().is_ready());
+            let (panicked, _) =
+                PollWake::new(&inner).poll_catching(|_| panic!("restore the outer timer target"));
+            assert!(panicked.is_err());
+            assert_eq!(timer_target(original).unwrap().key(), outer.key());
+            thread::scope(|s| {
+                s.spawn(|| {
+                    assert!(CURRENT.get().task.is_null());
+                    check_outer();
+                });
+            });
+            Poll::Ready(())
+        });
+        assert!(result.unwrap().is_ready());
+        assert!(!notified);
+        assert!(CURRENT.get().task.is_null());
+        assert_eq!(Arc::strong_count(&outer.0), 1);
+        assert_eq!(Arc::strong_count(&inner.0), 2);
+    }
+
+    #[test]
     fn owned_signal_is_local_only_for_the_current_target_and_poll() {
         let task = new_task();
         let other = new_task();
@@ -828,6 +935,7 @@ mod tests {
         assert!(local);
         assert!(!task.0.header().state.notified());
         assert!(CURRENT.get().task.is_null());
+        assert!(CURRENT.get().waker.is_null());
         assert!(!CURRENT.get().notified);
     }
 
@@ -1123,4 +1231,10 @@ mod lifetime_tests {
         stale.wake();
         assert_eq!(drops.load(Relaxed), 1);
     }
+}
+
+#[cfg(test)]
+pub(super) fn with_test_waker(token: Arc<()>, run: impl FnOnce(&mut Context<'_>)) {
+    let task = Task(Allocation::new(async move { drop(token) }, Detached));
+    PollWake::new(&task).poll(|cx| run(cx));
 }

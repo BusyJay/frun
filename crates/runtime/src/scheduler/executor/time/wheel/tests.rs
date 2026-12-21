@@ -17,7 +17,12 @@ fn wheel() -> Arc<Wheel> {
 fn arm(timer: Pin<&mut Sleep>, wheel: &Arc<Wheel>, key: u64) {
     assert!(
         timer
-            .register(wheel.clone(), 0, key, Target(Waker::noop().clone()))
+            .register(
+                wheel.clone(),
+                0,
+                key,
+                Target::Foreign(Waker::noop().clone())
+            )
             .is_pending()
     );
 }
@@ -126,7 +131,7 @@ fn owned_wake_can_destroy_the_pinned_timer_synchronously() {
     let w = wheel();
     let mut timer = Box::pin(sleep(Duration::from_secs(3600)));
     let destroy = Arc::new(Destroy(Mutex::new(None)));
-    let target = Target(Waker::from(destroy.clone()));
+    let target = Target::Foreign(Waker::from(destroy.clone()));
     assert!(
         timer
             .as_mut()
@@ -243,7 +248,7 @@ fn close_before_link_rejects_publication() {
     assert_eq!(
         timer
             .as_mut()
-            .register(w.clone(), 0, 1, Target(Waker::noop().clone())),
+            .register(w.clone(), 0, 1, Target::Foreign(Waker::noop().clone())),
         Poll::Ready(Err(TimerError::Closed))
     );
     assert!(timer.home.is_none());
@@ -364,6 +369,52 @@ fn deadline_encoding_preserves_nanoseconds_and_rejects_overflow() {
     if let Some(d) = origin.checked_add(Duration::from_secs(u64::MAX / 1_000_000_000 + 1)) {
         assert_eq!(encode(origin, Some(d)), NEVER);
     }
+}
+
+#[test]
+fn mixed_targets_survive_promotion_replacement_and_cancellation() {
+    use crate::scheduler::executor::task::with_test_waker;
+    let w = wheel();
+    let mut timer = pin!(sleep(Duration::from_secs(3600)));
+    let mut peer = pin!(sleep(Duration::from_secs(3600)));
+    let token = Arc::new(());
+    with_test_waker(token.clone(), |cx| {
+        let target = Target::new(cx.waker());
+        assert!(matches!(target, Target::Native(_)));
+        assert!(
+            timer
+                .as_mut()
+                .register(w.clone(), 0, 4300, target)
+                .is_pending()
+        );
+    });
+    assert_eq!(Arc::strong_count(&token), 2);
+    arm(peer.as_mut(), &w, 4200);
+    let index = only_due(&w, 4096);
+    let mut targets = Batch::new();
+    assert!(!w.claim(index, 4096, &mut targets).0);
+    assert_eq!(targets.len, 0);
+    assert!(
+        timer
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    assert_eq!(Arc::strong_count(&token), 1);
+    with_test_waker(token.clone(), |cx| {
+        assert!(timer.as_mut().poll(cx).is_pending())
+    });
+    assert_eq!(Arc::strong_count(&token), 2);
+    timer.as_mut().reset(Instant::now());
+    assert_eq!(Arc::strong_count(&token), 1);
+    with_test_waker(token.clone(), |cx| {
+        assert!(peer.as_mut().poll(cx).is_pending());
+    });
+    assert!(!w.claim(only_due(&w, 4200), 4200, &mut targets).0);
+    assert_eq!(peer.entry.result(), Some(Ok(())));
+    assert_eq!(Arc::strong_count(&token), 2);
+    drop(targets);
+    assert_eq!(Arc::strong_count(&token), 1);
 }
 
 #[test]

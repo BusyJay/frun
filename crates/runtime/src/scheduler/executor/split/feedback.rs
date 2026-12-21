@@ -153,7 +153,7 @@ impl Feedback {
         pool: &Shared,
         service_due: bool,
     ) {
-        let demand = Demand::sample(fifo, three, fair.waiting(ranked));
+        let demand = Demand::sample(fifo, three, fair.short_waiting(pool, fifo.id, ranked));
         if service_due {
             if three.tuning.adaptive_shares {
                 self.update(demand, pool.long_backlog());

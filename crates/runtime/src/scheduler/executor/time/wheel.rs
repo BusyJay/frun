@@ -171,11 +171,12 @@ struct Node {
     target: Stored,
 }
 
-// Before binding the wake payload is vacant. Keep a weak
+// Before binding the two wake payloads are vacant. Keep a weak
 // handle there until the first successful pending poll.
 enum Stored {
     Idle(Option<TimerHandle>),
-    Waiting(Target),
+    Native(super::super::Task),
+    Foreign(Waker),
 }
 
 impl Stored {
@@ -192,12 +193,14 @@ impl Stored {
 
     fn replace(&mut self, target: Option<Target>) -> Option<Target> {
         let next = match target {
-            Some(target) => Self::Waiting(target),
+            Some(Target::Native(task)) => Self::Native(task),
+            Some(Target::Foreign(waker)) => Self::Foreign(waker),
             None => Self::Idle(None),
         };
         match std::mem::replace(self, next) {
             Self::Idle(_) => None,
-            Self::Waiting(target) => Some(target),
+            Self::Native(task) => Some(Target::Native(task)),
+            Self::Foreign(waker) => Some(Target::Foreign(waker)),
         }
     }
 }

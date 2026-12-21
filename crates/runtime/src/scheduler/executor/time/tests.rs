@@ -214,7 +214,7 @@ fn foreign_batch_compacts_gaps_in_order_and_reuses_all_slots() {
         // The second zero is still in the four-target window. After
         // four other distinct targets, the last zero must wake again.
         for i in [0, 1, 1, 2, 3, 0, 4, 4, 0] {
-            batch.push(Target(wakers[i].clone()));
+            batch.push(Target::Foreign(wakers[i].clone()));
         }
         batch.flush();
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [0, 1, 2, 3, 4, 0]);
@@ -234,10 +234,10 @@ fn shared_targets_are_coalesced_only_in_one_batch() {
     let c = Arc::new(Count(AtomicUsize::new(0)));
     let mut batch = Batch::new();
     for _ in 0..BATCH {
-        batch.push(Target(Waker::from(c.clone())));
+        batch.push(Target::Foreign(Waker::from(c.clone())));
     }
     batch.flush();
-    batch.push(Target(Waker::from(c.clone())));
+    batch.push(Target::Foreign(Waker::from(c.clone())));
     batch.flush();
     assert_eq!(c.0.load(Relaxed), 2);
 }
@@ -290,8 +290,8 @@ fn foreign_panic_does_not_discard_the_rest_of_a_batch() {
     }
     let (w, rx) = alert();
     let mut batch = Batch::new();
-    batch.push(Target(Arc::new(Panics).into()));
-    batch.push(Target(w));
+    batch.push(Target::Foreign(Arc::new(Panics).into()));
+    batch.push(Target::Foreign(w));
     batch.flush();
     rx.recv_timeout(WAIT).unwrap();
 }
@@ -605,4 +605,53 @@ fn explicit_binding_survives_unpolled_reset_expiry_and_reuse() {
         poll(&mut timer, Waker::noop()),
         Poll::Ready(Err(TimerError::Closed))
     );
+}
+
+#[test]
+fn one_batch_routes_consecutive_wakes_across_pools_and_foreign_callbacks() {
+    let a = Executor::adaptive_with_timers(1).unwrap();
+    let b = Executor::adaptive_with_timers(1).unwrap();
+    let mut batch = Batch::new();
+    let (done, results) = mpsc::channel();
+    let (foreign, called) = alert();
+    for (i, pool) in [&a, &a, &b, &b, &b, &a].into_iter().enumerate() {
+        if i == 4 {
+            batch.push(Target::Foreign(foreign.clone()));
+        }
+        let owner = Arc::downgrade(&pool.shared);
+        let done = done.clone();
+        let (tx, rx) = mpsc::channel();
+        pool.spawner()
+            .spawn_detached(async move {
+                let mut first = true;
+                std::future::poll_fn(|cx| {
+                    if std::mem::take(&mut first) {
+                        tx.send(Target::new(cx.waker())).unwrap();
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(())
+                    }
+                })
+                .await;
+                done.send(worker_id(&owner.upgrade().unwrap())).unwrap();
+            })
+            .unwrap();
+        let target = rx.recv_timeout(WAIT).unwrap();
+        assert!(matches!(target, Target::Native(_)));
+        batch.push(target);
+    }
+    // Each single worker must have finished publishing its idle tasks
+    // before the batch runs. No wall-clock deadline determines the order.
+    for pool in [&a, &b] {
+        let (tx, rx) = mpsc::channel();
+        pool.spawner()
+            .spawn_detached(async move { tx.send(()).unwrap() })
+            .unwrap();
+        rx.recv_timeout(WAIT).unwrap();
+    }
+    batch.flush();
+    called.recv_timeout(WAIT).unwrap();
+    for _ in 0..6 {
+        assert_eq!(results.recv_timeout(WAIT).unwrap(), Some(0));
+    }
 }
