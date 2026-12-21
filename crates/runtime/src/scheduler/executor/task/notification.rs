@@ -20,6 +20,9 @@ pub(super) enum Return<T> {
 
 pub(super) struct Slot<T, M> {
     state: AtomicU8,
+    // Set by the first pending poll, before the token can move to a peer.
+    #[cfg(not(frun_loom))]
+    pub(super) lane: AtomicU8,
     // Only the exclusive poll/cancel owner or final destructor can
     // touch this flag. It fits beside state in the header padding.
     future_live: UnsafeCell<bool>,
@@ -50,6 +53,8 @@ impl<T, M> Slot<T, M> {
     pub(super) fn new() -> Self {
         Self {
             state: AtomicU8::new(RUNNING),
+            #[cfg(not(frun_loom))]
+            lane: AtomicU8::new(0),
             future_live: UnsafeCell::new(true),
             work: UnsafeCell::new(None),
             resume: UnsafeCell::new(None),

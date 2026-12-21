@@ -46,7 +46,10 @@ unsafe impl<F: Send, S: Sync> Sync for Allocation<F, S> {}
 impl<F, S> Allocation<F, S> {
     fn new(future: F, sink: S) -> Arc<Self> {
         Arc::new(Self {
-            header: Header { state: Slot::new() },
+            header: Header {
+                state: Slot::new(),
+                link: Default::default(),
+            },
             future: UnsafeCell::new(std::mem::MaybeUninit::new(future)),
             sink,
         })
@@ -76,7 +79,66 @@ impl<F, S> Drop for Allocation<F, S> {
     }
 }
 
-trait Erased: Send + Sync {
+// The only source of registry links is this concrete Arc conversion.
+// Erasure for normal execution, wakers and joins remains unchanged.
+type Node = *const super::registry::Link;
+pub(super) type Restore = unsafe fn(Node) -> Task;
+
+impl<F, S> Allocation<F, S>
+where
+    F: Future + Send + 'static,
+    S: Sink<F::Output>,
+{
+    unsafe fn from_link(node: Node) -> Task {
+        // SAFETY: a chain only contains members with the same TypeId as
+        // Self. Projection and recovery use the same concrete layout,
+        // including over-alignment and compiler field reordering.
+        let raw = unsafe {
+            node.byte_sub(std::mem::offset_of!(Self, header.link))
+                .cast::<Self>()
+        };
+        // SAFETY: either unlink or shutdown took this node, never both.
+        Task(unsafe { Arc::<Self>::from_raw(raw) })
+    }
+}
+
+impl Task {
+    pub(super) fn kind(&self) -> std::any::TypeId {
+        std::any::Any::type_id(self.0.as_ref())
+    }
+
+    pub(super) fn root(&self) -> (Node, Restore) {
+        self.0.clone().into_root()
+    }
+}
+
+#[cfg(test)]
+impl Task {
+    pub(super) fn registry_probe(value: impl Future<Output = ()> + Send + 'static) -> Self {
+        Self(Allocation::new(value, Detached))
+    }
+
+    pub(super) fn registry_count(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
+}
+
+impl Task {
+    pub(super) fn lane(&self) -> usize {
+        self.0.header().state.lane.load(Relaxed) as usize
+    }
+
+    pub(super) fn place(&self) -> usize {
+        // The first poll owner publishes this immutable index before
+        // handing off the poll token. A steal never changes membership.
+        let id = super::WORKER.get().unwrap_or(0) % super::registry::LANES;
+        self.0.header().state.lane.store(id as u8, Relaxed);
+        id
+    }
+}
+
+trait Erased: Send + Sync + std::any::Any {
+    fn into_root(self: Arc<Self>) -> (Node, Restore);
     fn header(&self) -> &Header;
     fn waker(self: Arc<Self>) -> RawWaker;
     /// # Safety
@@ -93,6 +155,15 @@ where
     F: Future + Send + 'static,
     S: Sink<F::Output>,
 {
+    fn into_root(self: Arc<Self>) -> (Node, Restore) {
+        let raw = Arc::into_raw(self);
+        // SAFETY: project the raw Arc without narrowing provenance to a
+        // reference to a field. Only the matched recovery function may
+        // reverse the projection and consume this reference.
+        let node = unsafe { &raw const (*raw).header.link };
+        (node, Self::from_link)
+    }
+
     fn header(&self) -> &Header {
         &self.header
     }
@@ -295,6 +366,7 @@ impl Resume {
 // The slot transfers only the right to access the pinned future. A
 // refcounted driver inside its own notification state would form a cycle.
 struct Header {
+    link: super::registry::Link,
     state: Slot<(), Resume>,
 }
 
@@ -393,6 +465,11 @@ fn with_current<R>(f: impl FnOnce(&Task, &Cell<Current>) -> R) -> Option<R> {
 }
 
 impl Task {
+    pub(super) fn link(&self) -> &super::registry::Link {
+        &self.0.header().link
+    }
+
+    #[cfg(test)]
     pub(super) fn key(&self) -> usize {
         Arc::as_ptr(&self.0).addr()
     }

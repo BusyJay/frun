@@ -15,6 +15,7 @@ mod controls;
 mod join;
 mod parking;
 mod rank;
+mod registry;
 mod split;
 mod task;
 #[cfg(feature = "trace")]
@@ -34,7 +35,7 @@ use parking::Parking;
 use rank::{CAP, Rank};
 use split::ExchangePolicy;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     future::{Future, poll_fn},
     io,
     sync::{
@@ -64,7 +65,6 @@ pub enum Policy {
 }
 
 const SLICE: Duration = Duration::from_micros(8);
-const SHARDS: usize = 32;
 const INJECTORS: usize = 4;
 const SUBMITTERS: usize = 8;
 const BATCH: usize = 8;
@@ -87,7 +87,7 @@ struct Submitter {
 type Submission = CachePadded<Submitter>;
 thread_local! {
     // Dedicated threads stay workers through queue and TLS destruction.
-    static WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static WORKER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static SUBMITTER: usize = {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         NEXT.fetch_add(1, Relaxed) % SUBMITTERS
@@ -349,7 +349,7 @@ impl Executor {
                 .collect(),
             closed: AtomicBool::new(false),
             parking: Parking::new(workers),
-            live: std::array::from_fn(|_| Mutex::new(HashMap::new())),
+            live: registry::Registry::new(workers),
             exhausted: AtomicBool::new(false),
             excess: Mutex::new(VecDeque::new()),
         });
@@ -393,17 +393,12 @@ impl Drop for Executor {
         pool.parking.wake_all();
         // Workers in different pools can drop each other's executors.
         // Joining any pool from a worker can close a wait cycle.
-        if !WORKER.get() {
+        if WORKER.get().is_none() {
             for worker in self.threads.drain(..) {
                 let _ = worker.join();
             }
         }
-        for shard in &pool.live {
-            let tasks = std::mem::take(&mut *shard.lock().unwrap());
-            for task in tasks.into_values() {
-                task.close()
-            }
-        }
+        pool.live.close();
     }
 }
 
@@ -415,7 +410,7 @@ struct Shared {
     loads: Box<[CachePadded<AtomicUsize>]>,
     closed: AtomicBool,
     parking: Parking,
-    live: [Mutex<HashMap<usize, Task>>; SHARDS],
+    live: registry::Registry,
     exhausted: AtomicBool,
     excess: Mutex<VecDeque<Packet>>,
 }
@@ -426,18 +421,11 @@ impl Shared {
     }
 
     fn register(&self, task: &Task) -> bool {
-        let key = task.key();
-        let mut live = self.live[(key >> 6) % SHARDS].lock().unwrap();
-        if self.stopped() {
-            return false;
-        }
-        live.insert(key, task.clone());
-        true
+        self.live.register(self, task)
     }
 
     fn retire(&self, task: &Task) {
-        let key = task.key();
-        self.live[(key >> 6) % SHARDS].lock().unwrap().remove(&key);
+        self.live.retire(task);
     }
 
     fn publish(&self, item: impl Into<Packet>) {
@@ -567,7 +555,7 @@ impl<'a> Worker<'a> {
         long: Option<LocalQueue<Packet>>,
         fair: Option<(usize, ShortAdmission)>,
     ) {
-        WORKER.set(true);
+        WORKER.set(Some(id));
         pool.parking.attach(id);
         let home = id % pool.global.len();
         let mut worker = Self {
