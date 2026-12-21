@@ -114,8 +114,9 @@ Claim b                  empty                 [c]     active
 ```
 
 Between the last two rows, cancelling `b` unlinks it from A while
-cancelling `c` unlinks it from B. Neither operation has to wait for
-the whole bucket to drain.
+cancelling `c` unlinks it from B. If cancellation empties A, the
+draining worker's next claim still checks B and restores its hint
+even though the claim took no entries.
 
 ### Pinning and cancellation
 
