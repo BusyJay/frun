@@ -4,6 +4,7 @@ pub use exchange::ExchangeConfig;
 mod fair;
 mod feedback;
 mod retire;
+mod search;
 mod timers;
 use super::super::worker::search_peers;
 use super::*;
@@ -178,6 +179,7 @@ impl Lane {
 }
 
 pub(super) struct Short {
+    search: CachePadded<search::Group>,
     pub(super) three: Option<Continuations>,
     queue: Lane,
     turn: Turn,
@@ -202,6 +204,7 @@ pub(super) fn lanes(
     (
         locals,
         Some(Box::new(Short {
+            search: CachePadded::new(search::Group::default()),
             queue: Lane::new(),
             turn: Turn::new(config.short_turn),
             returns: config.separate_returns.then(Lane::new),
@@ -564,12 +567,39 @@ fn drive<const FAIR: bool>(
         let mut result = balance.pick::<FAIR>(&mut fifo, &mut worker, &mut fair, false);
         if matches!(result, Steal::Empty) {
             retired.flush(pool);
-            pool.parking.register(worker.id);
+            // A shared check cannot see another worker's private rank.
+            let group = (adaptive
+                && search::Group::supported(shared.peers.len())
+                && fair.waiting(worker.private.as_ref().unwrap().len()) == 0
+                && fair
+                    .exchange
+                    .as_ref()
+                    .is_some_and(|x| x.long.len() == 0 && x.offers() == 0))
+            .then_some(&shared.search);
+            if let Some(group) = group {
+                group.enter();
+            }
+            let id = worker.id;
+            pool.parking.register(id);
             if pool.stopped() {
-                pool.parking.withdraw(worker.id);
+                pool.parking.withdraw(id);
+                if let Some(group) = group {
+                    group.leave(0);
+                }
                 break;
             }
-            result = balance.pick::<FAIR>(&mut fifo, &mut worker, &mut fair, true);
+            if let Some(group) = group {
+                let (found, wake) = group.check(
+                    || balance.pick::<FAIR>(&mut fifo, &mut worker, &mut fair, true),
+                    || pool.parking.withdraw(id),
+                );
+                if wake != 0 {
+                    pool.parking.signal_many(wake);
+                }
+                result = found;
+            } else {
+                result = balance.pick::<FAIR>(&mut fifo, &mut worker, &mut fair, true);
+            }
             if matches!(result, Steal::Empty) {
                 meter.tick(pool, true);
                 feedback = Feedback::default();
@@ -591,7 +621,11 @@ fn drive<const FAIR: bool>(
                     .unwrap()
                     .scale(meter.settings.request);
             }
-            pool.parking.withdraw(worker.id);
+            // A successful or contested group search already withdrew
+            // before passing its remaining checks to other workers.
+            if group.is_none() || matches!(result, Steal::Empty) {
+                pool.parking.withdraw(id);
+            }
         }
         let (mut item, short) = match result {
             Steal::Success(pair) => pair,

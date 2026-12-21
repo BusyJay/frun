@@ -11,6 +11,10 @@ pub mod executor;
 #[path = "scheduler/executor/parking.rs"]
 mod parking;
 
+#[cfg(all(test, frun_loom))]
+#[path = "scheduler/executor/split/search.rs"]
+mod search;
+
 // Model the joined allocation without starting the native executor.
 #[cfg(all(test, frun_loom))]
 #[path = "scheduler/executor/join/pair.rs"]
