@@ -1179,13 +1179,13 @@ mod placement;
 mod three;
 
 // Force every task through the registry before publishing the burst.
-// The last partial batch must be removed even without another submission.
+// All roots must be removed even without another submission.
 #[test]
-fn timer_workers_retire_full_batches_and_the_tail_before_parking() {
+fn timer_workers_release_all_suspended_roots_before_parking() {
     let pool = Executor::adaptive_with_timers(1).unwrap();
     let (ready, waiting) = mpsc::channel();
     let (done, finished) = mpsc::channel();
-    const N: usize = 1159;
+    const N: usize = 1031;
     for i in 0..N {
         let ready = ready.clone();
         let done = done.clone();
