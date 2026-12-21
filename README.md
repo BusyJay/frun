@@ -94,7 +94,8 @@ async fn two_delays(delay: Duration) -> Result<(), TimerError> {
 
 Internally, deadlines use nanoseconds from a process-local monotonic
 origin. Deadlines beyond that span (about 584 years) return
-`TimerError::OutOfRange`.
+`TimerError::OutOfRange`. See the [benchmark guide](crates/runtime/benches/timers.md)
+for registration, cancellation, memory and delivery measurements.
 
 ## Waiting for a change
 

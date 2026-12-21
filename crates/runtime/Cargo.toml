@@ -47,5 +47,13 @@ harness = false
 required-features = ["trace"]
 
 [[bench]]
+name = "timers"
+harness = false
+
+[[bench]]
+name = "timer_reuse"
+harness = false
+
+[[bench]]
 name = "task_alloc"
 harness = false
